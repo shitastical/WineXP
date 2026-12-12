@@ -18,39 +18,58 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 
 use crate::apps::{AppCtx, XpApp};
-use crate::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
-use crate::theme;
+use crate::ui::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
+use crate::ui::theme;
 
 // ---------------------------------------------------------------------------
 // Table geometry (table units; `y` grows up the table, away from the player)
 // ---------------------------------------------------------------------------
 
+/// Playfield width in table units, measured across the table's playable face.
 const TABLE_W: f32 = 200.0;
+/// Playfield length in table units, from the flippers up to the arch.
 const TABLE_L: f32 = 430.0;
 /// Camera distance; larger = weaker perspective (a flatter trapezoid).
 const CAM: f32 = 480.0;
 /// How strongly `z` (height) lifts a point on screen.
 const Z_LIFT: f32 = 0.62;
 
+/// Ball radius in table units; also the collision shell for every wall.
 const BALL_R: f32 = 6.0;
+/// Down-table acceleration, in table units per second squared.
 const GRAVITY: f32 = 330.0;
+/// Speed ceiling, so a multi-bumper hit cannot tunnel through a rail.
 const MAX_SPEED: f32 = 1150.0;
+/// Fixed physics tick. The simulation is stepped at this rate regardless of the
+/// frame rate so ball paths do not change with display speed.
 const PHYS_DT: f32 = 1.0 / 360.0;
 
 /// Plunger lane: the ball rides up the right-hand channel.
 const LANE_X: f32 = 87.0;
+/// Inner wall of the lane; the channel is the gap between this and the rail.
 const LANE_INNER: f32 = 74.0;
+/// Where the lane ends and the exit ramp toward the arch begins.
 const LANE_TOP: f32 = 205.0;
+/// Resting height of a ball seated on the plunger.
 const BALL_READY_Y: f32 = 26.0;
 
+/// Flipper length from pivot to tip.
 const FLIP_LEN: f32 = 46.0;
+/// Flipper capsule radius.
 const FLIP_R: f32 = 5.5;
+/// Resting angle of the left flipper; the right one mirrors it about vertical.
 const FLIP_REST_LEFT: f32 = -0.60;
+/// Fully raised angle of the left flipper.
 const FLIP_UP_LEFT: f32 = 0.56;
+/// Angular speed while a flipper is being raised, in radians per second.
 const FLIP_OMEGA: f32 = 15.5;
+/// Angular speed while it falls back to rest; slower, so the flipper does not
+/// snap away under a ball it just hit.
 const FLIP_RETURN: f32 = 9.0;
 
+/// Height of the menu bar strip along the top of the window.
 const MENU_H: f32 = 20.0;
+/// Height of the status bar along the bottom.
 const STATUS_H: f32 = 20.0;
 
 /// Rank ladder. The authentic thresholds live in `PINBALL.DAT`, so these are a
@@ -72,30 +91,53 @@ const RANKS: [(&str, u32); 10] = [
 // Palette
 // ---------------------------------------------------------------------------
 
+/// Playfield tint at the player's end, where the gradient starts.
 const PLAYFIELD_NEAR: Color32 = theme::rgb(0x1d2f6e);
+/// Playfield tint at the arch, where the gradient ends.
 const PLAYFIELD_FAR: Color32 = theme::rgb(0x0a1030);
+/// Dark face of the guide rails.
 const RAIL_SIDE: Color32 = theme::rgb(0x14161c);
+/// Lit top edge of the guide rails.
 const RAIL_TOP: Color32 = theme::rgb(0x8d97ad);
+/// Bumper body when it is not flashing.
 const BUMPER_BODY: Color32 = theme::rgb(0xc8203c);
+/// Bumper ring and skirting.
 const BUMPER_RIM: Color32 = theme::rgb(0xf4e04a);
+/// A drop target that is still standing.
 const TARGET_UP: Color32 = theme::rgb(0x36b9e8);
+/// A drop target that has been knocked down.
 const TARGET_DOWN: Color32 = theme::rgb(0x243447);
+/// Slingshot body when it is not flashing.
 const SLING: Color32 = theme::rgb(0xe8a020);
+/// Flipper face.
 const FLIPPER_BODY: Color32 = theme::rgb(0xdfe4ee);
+/// Flipper outline and pivot cap.
 const FLIPPER_EDGE: Color32 = theme::rgb(0x5d6579);
+/// Ball fill.
 const BALL_BODY: Color32 = theme::rgb(0xc9ced8);
+/// Backdrop of the dot-matrix score panel.
 const DISPLAY_BG: Color32 = theme::rgb(0x04170c);
+/// Lit dot colour of the score panel.
 const DISPLAY_INK: Color32 = theme::rgb(0x4dff7a);
 
+/// Builds a translucent colour from raw components.
+///
+/// Exists because the table's washes and glows are alpha-blended over the
+/// gradient below them, so the components have to stay readable at the call
+/// site rather than being reduced to a single opaque constant.
 fn translucent(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// What the table is doing, which decides whether physics runs and whether the
+/// ball is drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     /// Ball waiting on the plunger.
     Ready,
+    /// Ball in play; the simulation steps and the ball is drawn.
     Playing,
+    /// Every ball is gone; the table is frozen behind the game-over caption.
     GameOver,
 }
 
@@ -103,9 +145,16 @@ enum State {
 // 3D -> screen projection (one-point perspective down the table)
 // ---------------------------------------------------------------------------
 
+/// A one-point-perspective camera fitted to the playfield rectangle.
+///
+/// Exists so every painter projects through the same numbers: the table is
+/// stored in three dimensions, but the screen only ever sees this projection.
 struct Proj {
+    /// Screen x of table x = -`TABLE_W / 2` at the player's end.
     left: f32,
+    /// Screen y of table y = 0 (the drain end).
     bottom: f32,
+    /// Pixels per table unit at y = 0; perspective shrinks it further up.
     scale: f32,
 }
 
@@ -120,6 +169,10 @@ impl Proj {
         }
     }
 
+    /// Projects a table point to the screen.
+    ///
+    /// `y` also drives the perspective divisor, which is what makes the far end
+    /// of the table narrower than the near end.
     fn project(&self, x: f32, y: f32, z: f32) -> Pos2 {
         let k = CAM / (CAM + y);
         let sx = self.left + (x * k + TABLE_W * 0.5) * self.scale;
@@ -137,13 +190,17 @@ impl Proj {
 // Entities
 // ---------------------------------------------------------------------------
 
+/// The ball's simulation state: position and velocity on the table plane.
 #[derive(Clone, Copy)]
 struct Ball {
+    /// Centre position in table units.
     pos: Vec2,
+    /// Velocity in table units per second.
     vel: Vec2,
 }
 
 impl Ball {
+    /// Creates a stationary ball at `pos`.
     fn new(pos: Vec2) -> Self {
         Self {
             pos,
@@ -152,43 +209,65 @@ impl Ball {
     }
 }
 
+/// One flipper: its pivot, its swing limits, and where the swing is now.
 #[derive(Clone, Copy)]
 struct Flipper {
+    /// Pivot point in table units.
     pivot: Vec2,
-    /// Resting and fully-raised angles (radians).
+    /// Resting angle, in radians.
     rest: f32,
+    /// Fully raised angle, in radians.
     up: f32,
+    /// Current angle, in radians.
     angle: f32,
+    /// Current angular velocity, used to transfer the swing to the ball.
     omega: f32,
+    /// Whether the key or pointer is holding the flipper up.
     pressed: bool,
 }
 
 impl Flipper {
+    /// The flipper's tip, which is the far end of its collision segment.
     fn tip(&self) -> Vec2 {
         self.pivot + Vec2::new(self.angle.cos(), self.angle.sin()) * FLIP_LEN
     }
 }
 
+/// A pop bumper: a circle that throws the ball away and scores.
 struct Bumper {
+    /// Centre in table units.
     pos: Vec2,
+    /// Collision radius in table units.
     r: f32,
+    /// Seconds of white flash left, set on contact.
     flash: f32,
 }
 
+/// A slingshot: the diagonal kicker beside each flipper.
 struct Sling {
+    /// Top end of the kicking face.
     a: Vec2,
+    /// Bottom end of the kicking face.
     b: Vec2,
+    /// Seconds of white flash left, set on contact.
     flash: f32,
 }
 
+/// One drop target in the two banks.
 struct Target {
+    /// Centre in table units.
     pos: Vec2,
+    /// Whether the target has been knocked down this round.
     down: bool,
+    /// Seconds of white flash left, set when it is hit.
     flash: f32,
 }
 
+/// One top rollover lane, a sensor that lights without stopping the ball.
 struct Lane {
+    /// Sensor centre in table units.
     pos: Vec2,
+    /// Whether the lane has been rolled over this round.
     lit: bool,
 }
 
@@ -196,10 +275,16 @@ struct Lane {
 /// along the contact normal, and `one_way` walls only stop a ball that is
 /// travelling back down the table (used for the plunger-lane gate).
 struct Wall {
+    /// First endpoint in table units.
     a: Vec2,
+    /// Second endpoint in table units.
     b: Vec2,
+    /// Restitution of a bounce off this segment, 0..=1.
     rest: f32,
+    /// Extra impulse along the contact normal, used by the arch and slingshots.
     kick: f32,
+    /// When set, only a ball travelling back down the table (
+    /// `vel.y < 0`) collides with this segment.
     one_way: bool,
 }
 
@@ -207,32 +292,61 @@ struct Wall {
 // The app
 // ---------------------------------------------------------------------------
 
+/// The 3D Pinball window: the table, the score, and the current ball.
+///
+/// # Invariants
+///
+/// * `ball_no` never exceeds `balls`; the drain loop ends the game instead.
+/// * `rank` always indexes [`RANKS`], and only moves forward within a game.
+/// * `accumulator` never exceeds one physics step after [`Pinball::update`].
 pub struct Pinball {
+    /// The ball in play.
     ball: Ball,
+    /// Left and right flippers, in that order.
     flippers: [Flipper; 2],
+    /// Pop bumpers on the upper playfield.
     bumpers: Vec<Bumper>,
+    /// The two slingshots above the flippers.
     slings: Vec<Sling>,
+    /// Drop targets in the two banks.
     targets: Vec<Target>,
+    /// Top rollover lanes.
     lanes: Vec<Lane>,
+    /// Every static wall segment, including rails, arch, and the lane gate.
     walls: Vec<Wall>,
+    /// What the table is doing.
     state: State,
+    /// Score for the current game.
     score: u32,
+    /// Highest score seen since the app was opened; not persisted.
     high: u32,
+    /// The ball being played, 1-based.
     ball_no: u32,
+    /// Balls per game, chosen from the Players submenu.
     balls: u32,
+    /// Index into the [`RANKS`] ladder.
     rank: usize,
+    /// Transient caption shown on the score panel.
     message: String,
+    /// Seconds the caption has left to live.
     message_t: f32,
     /// Plunger pull-back, 0..1.
     charge: f32,
+    /// Whether Space is currently pulling the plunger.
     charging: bool,
+    /// Open dropdown state shared by the menu bar.
     menu: DropdownState,
+    /// Frame time of the previous update, used to derive `dt`.
     last_time: f64,
+    /// Physics time not yet consumed by a fixed step.
     accumulator: f32,
+    /// Seconds of whole-table score flash left.
     flash: f32,
 }
 
 impl Default for Pinball {
+    /// Builds the Space Cadet table in its ready state, with a three-ball game
+    /// and the launch prompt already showing.
     fn default() -> Self {
         Self {
             ball: Ball::new(Vec2::new(LANE_X, BALL_READY_Y)),
@@ -255,26 +369,79 @@ impl Default for Pinball {
                 },
             ],
             bumpers: vec![
-                Bumper { pos: Vec2::new(0.0, 244.0), r: 19.0, flash: 0.0 },
-                Bumper { pos: Vec2::new(-44.0, 296.0), r: 19.0, flash: 0.0 },
-                Bumper { pos: Vec2::new(44.0, 296.0), r: 19.0, flash: 0.0 },
+                Bumper {
+                    pos: Vec2::new(0.0, 244.0),
+                    r: 19.0,
+                    flash: 0.0,
+                },
+                Bumper {
+                    pos: Vec2::new(-44.0, 296.0),
+                    r: 19.0,
+                    flash: 0.0,
+                },
+                Bumper {
+                    pos: Vec2::new(44.0, 296.0),
+                    r: 19.0,
+                    flash: 0.0,
+                },
             ],
             slings: vec![
-                Sling { a: Vec2::new(-96.0, 152.0), b: Vec2::new(-57.0, 96.0), flash: 0.0 },
-                Sling { a: Vec2::new(96.0, 152.0), b: Vec2::new(57.0, 96.0), flash: 0.0 },
+                Sling {
+                    a: Vec2::new(-96.0, 152.0),
+                    b: Vec2::new(-57.0, 96.0),
+                    flash: 0.0,
+                },
+                Sling {
+                    a: Vec2::new(96.0, 152.0),
+                    b: Vec2::new(57.0, 96.0),
+                    flash: 0.0,
+                },
             ],
             targets: vec![
-                Target { pos: Vec2::new(-84.0, 212.0), down: false, flash: 0.0 },
-                Target { pos: Vec2::new(-84.0, 244.0), down: false, flash: 0.0 },
-                Target { pos: Vec2::new(-84.0, 276.0), down: false, flash: 0.0 },
-                Target { pos: Vec2::new(52.0, 212.0), down: false, flash: 0.0 },
-                Target { pos: Vec2::new(52.0, 244.0), down: false, flash: 0.0 },
-                Target { pos: Vec2::new(52.0, 276.0), down: false, flash: 0.0 },
+                Target {
+                    pos: Vec2::new(-84.0, 212.0),
+                    down: false,
+                    flash: 0.0,
+                },
+                Target {
+                    pos: Vec2::new(-84.0, 244.0),
+                    down: false,
+                    flash: 0.0,
+                },
+                Target {
+                    pos: Vec2::new(-84.0, 276.0),
+                    down: false,
+                    flash: 0.0,
+                },
+                Target {
+                    pos: Vec2::new(52.0, 212.0),
+                    down: false,
+                    flash: 0.0,
+                },
+                Target {
+                    pos: Vec2::new(52.0, 244.0),
+                    down: false,
+                    flash: 0.0,
+                },
+                Target {
+                    pos: Vec2::new(52.0, 276.0),
+                    down: false,
+                    flash: 0.0,
+                },
             ],
             lanes: vec![
-                Lane { pos: Vec2::new(-46.0, 348.0), lit: false },
-                Lane { pos: Vec2::new(0.0, 366.0), lit: false },
-                Lane { pos: Vec2::new(46.0, 348.0), lit: false },
+                Lane {
+                    pos: Vec2::new(-46.0, 348.0),
+                    lit: false,
+                },
+                Lane {
+                    pos: Vec2::new(0.0, 366.0),
+                    lit: false,
+                },
+                Lane {
+                    pos: Vec2::new(46.0, 348.0),
+                    lit: false,
+                },
             ],
             walls: Self::build_walls(),
             state: State::Ready,
@@ -296,6 +463,11 @@ impl Default for Pinball {
 }
 
 impl Pinball {
+    /// Builds every static wall segment of the table.
+    ///
+    /// The table is described as polylines rather than individual segments so
+    /// the geometry stays readable: rails, the top arch, the lane exit ramp and
+    /// the one-way gate are each one list.
     fn build_walls() -> Vec<Wall> {
         let mut w: Vec<Wall> = Vec::new();
         let mut polyline = |pts: &[(f32, f32)], rest: f32, one_way: bool| {
@@ -318,7 +490,12 @@ impl Pinball {
         // to the left once it reaches the top of the channel.
         polyline(&[(LANE_INNER, 0.0), (LANE_INNER, LANE_TOP)], 0.45, false);
         polyline(
-            &[(LANE_INNER, LANE_TOP), (76.0, 235.0), (62.0, 258.0), (44.0, 266.0)],
+            &[
+                (LANE_INNER, LANE_TOP),
+                (76.0, 235.0),
+                (62.0, 258.0),
+                (44.0, 266.0),
+            ],
             0.45,
             false,
         );
@@ -358,6 +535,7 @@ impl Pinball {
         w
     }
 
+    /// Builds the File, Options, Games and Help menus.
     fn menus(&self) -> Vec<DropdownMenu> {
         let plain = |text: &str, hotkey: &str, disabled: bool, symbol: Symbol| MenuItem::Item {
             icon: "",
@@ -375,16 +553,7 @@ impl Pinball {
                         icon: "",
                         text: "Players".to_owned(),
                         align_bottom: false,
-                        items: (1..=4)
-                            .map(|n| {
-                                plain(
-                                    &format!("{n} Player{}", if n == 1 { "" } else { "s" }),
-                                    "",
-                                    false,
-                                    if n == self.balls { Symbol::Check } else { Symbol::None },
-                                )
-                            })
-                            .collect(),
+                        items: (1..=4).map(|n| self.player_item(n)).collect(),
                     },
                     MenuItem::Separator,
                     plain("Exit", "", false, Symbol::None),
@@ -414,6 +583,7 @@ impl Pinball {
         ]
     }
 
+    /// Applies one menu-bar selection.
     fn on_menu(&mut self, item: &str, ctx: &mut AppCtx) {
         match item {
             "New Game" => self.new_game(),
@@ -427,11 +597,29 @@ impl Pinball {
         }
     }
 
+    /// Sets the number of balls per game and starts a new game with it.
     fn set_players(&mut self, n: u32) {
         self.balls = n;
         self.new_game();
     }
 
+    /// Builds one Players submenu entry, checked when it is the active count.
+    fn player_item(&self, players: u32) -> MenuItem {
+        let label = format!("{players} Player{}", if players == 1 { "" } else { "s" });
+        MenuItem::Item {
+            icon: "",
+            text: label,
+            hotkey: String::new(),
+            disabled: false,
+            symbol: if players == self.balls {
+                Symbol::Check
+            } else {
+                Symbol::None
+            },
+        }
+    }
+
+    /// Resets the score, the rank, the targets and the lanes, then racks a ball.
     fn new_game(&mut self) {
         self.score = 0;
         self.ball_no = 1;
@@ -447,6 +635,7 @@ impl Pinball {
         self.ready();
     }
 
+    /// Seats a fresh ball on the plunger and arms the launch prompt.
     fn ready(&mut self) {
         self.ball = Ball::new(Vec2::new(LANE_X, BALL_READY_Y));
         self.state = State::Ready;
@@ -455,11 +644,14 @@ impl Pinball {
         self.say("HOLD SPACE TO PULL THE PLUNGER");
     }
 
+    /// Shows a caption on the score panel for three and a half seconds.
     fn say(&mut self, text: &str) {
         self.message = text.to_owned();
         self.message_t = 3.5;
     }
 
+    /// Adds points, promotes the rank when a threshold is crossed, and tracks
+    /// the high score.
     fn add_score(&mut self, points: u32) {
         self.score += points;
         self.flash = 1.0;
@@ -473,12 +665,21 @@ impl Pinball {
         }
     }
 
+    /// The name of the current rank.
     fn rank_name(&self) -> &'static str {
         RANKS[self.rank].0
     }
 
     // ---- input -------------------------------------------------------------
 
+    /// Reads the keyboard and pointer for this frame and drives the flippers,
+    /// the plunger, and the new-game shortcut.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - the playfield rectangle; a pointer inside it acts as a
+    ///   two-sided flipper pair.
+    /// * `dt` - seconds since the previous frame, used to charge the plunger.
     fn handle_input(&mut self, ui: &mut Ui, field: Rect, dt: f32) {
         let (z, x, left_key, right_key, space, f2) = ui.input(|i| {
             (
@@ -525,7 +726,6 @@ impl Pinball {
                 // arch: a much harder plunge slams into the dome and comes
                 // straight back down the lane.
                 let velocity = 480.0 + 180.0 * self.charge;
-                eprintln!("DBG launch charge={:.2} vel={velocity:.0}", self.charge);
                 self.ball.vel = Vec2::new(0.0, velocity);
                 self.charging = false;
                 self.charge = 0.0;
@@ -543,6 +743,10 @@ impl Pinball {
 
     // ---- simulation --------------------------------------------------------
 
+    /// Advances timers and runs as many fixed physics steps as `dt` allows.
+    ///
+    /// The step count is capped so a long frame cannot spiral: after sixteen
+    /// steps the leftover accumulator is dropped rather than simulated late.
     fn update(&mut self, dt: f32) {
         if self.message_t > 0.0 {
             self.message_t -= dt;
@@ -570,6 +774,8 @@ impl Pinball {
         }
     }
 
+    /// One fixed physics tick: flippers, integration, then every collision in
+    /// table order.
     fn step(&mut self, dt: f32) {
         // ---- flippers ----
         for f in &mut self.flippers {
@@ -710,16 +916,12 @@ impl Pinball {
 
         // ---- drain / out of bounds ----
         if self.ball.pos.y < 10.0 || self.ball.pos.x.abs() > 118.0 || self.ball.pos.y > 430.0 {
-            eprintln!("DBG oob pos=({:.1},{:.1})", self.ball.pos.x, self.ball.pos.y);
             self.drain();
         }
     }
 
+    /// Loses the current ball and either racks the next one or ends the game.
     fn drain(&mut self) {
-        eprintln!(
-            "DBG drain ball_no={} pos=({:.1},{:.1}) vel=({:.1},{:.1})",
-            self.ball_no, self.ball.pos.x, self.ball.pos.y, self.ball.vel.x, self.ball.vel.y
-        );
         self.ball_no += 1;
         if self.ball_no > self.balls {
             self.state = State::GameOver;
@@ -732,6 +934,8 @@ impl Pinball {
 
     // ---- rendering ---------------------------------------------------------
 
+    /// Paints the playfield plate, its gradient wash, the logo and the score
+    /// flash.
     fn draw_field(&self, p: &egui::Painter, proj: &Proj) {
         let plate = |y0: f32, y1: f32| {
             vec![
@@ -782,6 +986,7 @@ impl Pinball {
         }
     }
 
+    /// Paints every static wall as a lit-topped rail.
     fn draw_walls(&self, p: &egui::Painter, proj: &Proj) {
         const RAIL_H: f32 = 11.0;
         for w in &self.walls {
@@ -798,6 +1003,7 @@ impl Pinball {
         }
     }
 
+    /// Paints the plunger, pulled back by the current charge.
     fn draw_plunger(&self, p: &egui::Painter, proj: &Proj) {
         let tip_y = 12.0 - 9.0 * self.charge;
         let a = proj.project(LANE_X - 10.0, -2.0, 0.0);
@@ -811,6 +1017,7 @@ impl Pinball {
         ));
     }
 
+    /// Paints the two slingshots, white while flashing after a hit.
     fn draw_slings(&self, p: &egui::Painter, proj: &Proj) {
         for s in &self.slings {
             let a = proj.project(s.a.x, s.a.y, 0.0);
@@ -825,6 +1032,8 @@ impl Pinball {
         }
     }
 
+    /// Paints the drop-target banks, distinguishing standing from knocked-down
+    /// targets.
     fn draw_targets(&self, p: &egui::Painter, proj: &Proj) {
         for t in &self.targets {
             let c = proj.project(t.pos.x, t.pos.y, 2.0);
@@ -844,6 +1053,7 @@ impl Pinball {
         }
     }
 
+    /// Paints the pop bumpers as lit cylinders.
     fn draw_bumpers(&self, p: &egui::Painter, proj: &Proj) {
         for b in &self.bumpers {
             let base = proj.project(b.pos.x, b.pos.y, 0.0);
@@ -865,11 +1075,16 @@ impl Pinball {
             p.circle_filled(
                 top,
                 r * 0.45,
-                if lit { BUMPER_RIM } else { theme::rgb(0x7d1024) },
+                if lit {
+                    BUMPER_RIM
+                } else {
+                    theme::rgb(0x7d1024)
+                },
             );
         }
     }
 
+    /// Paints the top rollover lanes, filled when lit.
     fn draw_lanes(&self, p: &egui::Painter, proj: &Proj) {
         for l in &self.lanes {
             let c = proj.project(l.pos.x, l.pos.y, 1.0);
@@ -881,6 +1096,7 @@ impl Pinball {
         }
     }
 
+    /// Paints both flippers as capsules around their pivot-to-tip segment.
     fn draw_flippers(&self, p: &egui::Painter, proj: &Proj) {
         for f in &self.flippers {
             let a = proj.project(f.pivot.x, f.pivot.y, 3.0);
@@ -896,6 +1112,7 @@ impl Pinball {
         }
     }
 
+    /// Paints the ball, with a highlight for its sphere shading.
     fn draw_ball(&self, p: &egui::Painter, proj: &Proj) {
         if self.state == State::GameOver {
             return;
@@ -951,6 +1168,7 @@ impl Pinball {
         }
     }
 
+    /// Paints the status bar: player and ball, rank, and high score.
     fn draw_status(&self, p: &egui::Painter, rect: Rect) {
         p.rect_filled(rect, 0.0, theme::rgb(0xc0c0c0));
         p.line_segment(
@@ -963,7 +1181,11 @@ impl Pinball {
         p.text(
             Pos2::new(rect.left() + 6.0, y),
             Align2::LEFT_CENTER,
-            format!("Player 1   Ball {}/{}", self.ball_no.min(self.balls), self.balls),
+            format!(
+                "Player 1   Ball {}/{}",
+                self.ball_no.min(self.balls),
+                self.balls
+            ),
             font.clone(),
             Color32::BLACK,
         );
@@ -985,10 +1207,12 @@ impl Pinball {
 }
 
 impl XpApp for Pinball {
+    /// The window is sized for the whole table at a comfortable scale.
     fn natural_size(&self) -> Option<Vec2> {
         Some(Vec2::new(360.0, 620.0))
     }
 
+    /// Paints the menu bar, the table, and the status bar, in that order.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         let area = ctx.content_rect;
         let painter = ui.painter().clone();
@@ -1050,6 +1274,8 @@ impl XpApp for Pinball {
 // Small geometry helpers
 // ---------------------------------------------------------------------------
 
+/// Scales `v` down to `max` when it is longer than that, leaving its direction
+/// unchanged.
 fn clamp_speed(v: Vec2, max: f32) -> Vec2 {
     let l = v.length();
     if l > max {
@@ -1059,6 +1285,10 @@ fn clamp_speed(v: Vec2, max: f32) -> Vec2 {
     }
 }
 
+/// The point on segment `a`-`b` closest to `p`.
+///
+/// A degenerate segment collapses to `a`, which keeps the collision maths from
+/// dividing by zero on a zero-length wall.
 fn closest_point(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     let ab = b - a;
     let len2 = ab.length_sq();

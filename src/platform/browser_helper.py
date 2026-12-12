@@ -3,16 +3,23 @@
 No HTTP proxy or HTML simulation: WebKit owns HTTPS, JavaScript and navigation.
 """
 import os
+import json
+import shutil
+import sys
+import tempfile
+import threading
+import time
+
+# The XDG directories the browser's private profile uses are set by the Rust
+# side before this process starts. GLib reads the environment once, when it
+# initialises, and WebKit's web and network processes inherit that snapshot —
+# so pointing them at the user's home from here would be too late, and would
+# leave the subprocesses unable to write when the home directory is full.
 os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
 # Renderer placement requires X11. Wayland sessions use XWayland when available.
 if os.environ.get("DISPLAY"):
     os.environ.setdefault("GDK_BACKEND", "x11")
-import json
-import sys
-import threading
-import tempfile
-import shutil
-import time
+
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -22,6 +29,33 @@ from gi.repository import Gtk, WebKit2, Gdk, GLib
 
 def emit(**data):
     print(json.dumps(data), flush=True)
+
+
+def downloads_directory():
+    """The folder a download is saved into.
+
+    Windows XP saves downloads into the signed-in user's Downloads folder,
+    which lives under the profile's `users` tree. The folder of the user the
+    prefix belongs to is used, so the file lands where Explorer will show it.
+    """
+    root = os.environ.get("WINXP_DRIVE_C")
+    if not root:
+        prefix = os.environ.get("WINEPREFIX", os.path.join(os.path.expanduser("~"), ".wine"))
+        root = os.path.join(prefix, "drive_c")
+    users = os.path.join(root, "users")
+    name = None
+    if os.path.isdir(users):
+        for entry in sorted(os.listdir(users)):
+            if entry.lower() == "public":
+                continue
+            if os.path.isdir(os.path.join(users, entry)):
+                name = entry
+                break
+    if name is None:
+        name = os.environ.get("USER", "User")
+    directory = os.path.join(users, name, "Downloads")
+    os.makedirs(directory, exist_ok=True)
+    return directory
 
 
 class Browser:
@@ -140,20 +174,23 @@ class Browser:
 
     def download_destination(self, download, suggested):
         from pathlib import Path
-        root = os.environ.get("WINXP_DRIVE_C") or os.path.join(os.environ.get("WINEPREFIX", os.path.expanduser("~/.wine")), "drive_c")
-        directory = os.path.join(root, "users", os.environ.get("USER", "User"), "Downloads")
-        os.makedirs(directory, exist_ok=True)
-        name = os.path.basename(suggested).replace("\\\\", "_") or "download"
-        destination = os.path.join(directory, name)
-        stem, extension = os.path.splitext(name)
-        index = 1
-        while os.path.exists(destination):
-            destination = os.path.join(directory, stem + " (" + str(index) + ")" + extension)
-            index += 1
+        destination = os.path.join(downloads_directory(), self.unique_name(suggested))
         download.set_destination(Path(destination).as_uri())
         self.downloads[download] = destination
         emit(download=destination, download_progress=0, download_state="started")
         return True
+
+    def unique_name(self, suggested):
+        """The name a download is saved under, without clobbering an old one."""
+        name = os.path.basename(suggested).replace("\\", "_") or "download"
+        directory = downloads_directory()
+        stem, extension = os.path.splitext(name)
+        candidate = name
+        index = 1
+        while os.path.exists(os.path.join(directory, candidate)):
+            candidate = stem + " (" + str(index) + ")" + extension
+            index += 1
+        return candidate
 
     def download_progress(self, download, length):
         emit(download=self.downloads.get(download, ""), download_progress=download.get_estimated_progress(), download_state="progress")

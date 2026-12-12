@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::data_dir;
+use crate::core::settings::data_dir;
 
 /// The version this build compares with (`Cargo.toml`'s semver).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,7 +69,10 @@ pub fn version_label(version: Version, channel: &str) -> String {
     } else {
         format!("{:02}", version.patch)
     };
-    format!("v{}.{:02}.{} {channel}", version.major, version.minor, patch)
+    format!(
+        "v{}.{:02}.{} {channel}",
+        version.major, version.minor, patch
+    )
 }
 
 /// The repository WineXP checks for releases (`WINXP_UPDATE_REPO` overrides).
@@ -79,20 +82,41 @@ pub const GITHUB_REPO: &str = "shitastical/WineXP";
 pub const GITHUB_ASSET: &str = "winxp-linux-x86_64";
 
 /// Free space that must remain on top of the artifact size, in bytes.
+///
+/// The download and the backup of the current binary coexist only briefly, but
+/// on a nearly full disk that overlap is what turns a valid update into a
+/// half-written executable. The margin is deliberately generous.
 const SLACK: u64 = 32 * 1024 * 1024;
-/// How long `curl` may take, and how long a self-check may take.
+
+/// How long `curl` may spend on one request before it is killed.
+///
+/// A hung transfer must not hang the update check: the UI polls the result.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a freshly built binary gets to answer `--version`.
+///
+/// Rail 6 treats a hang exactly like a crash, so this bound is a safety
+/// property, not a nicety.
 const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
-/// Entries kept in the audit log.
+
+/// Entries kept in the audit log; older entries are dropped on append.
 const LOG_LIMIT: usize = 200;
 
 // ---- versions ----------------------------------------------------------------
 
 /// A three-part semantic version.
+///
+/// Only the numeric triple participates in ordering: pre-release and build
+/// suffixes are stripped at parse time, because a manifest names one exact
+/// artifact rather than a channel. Ordering is derived, so `>` is the
+/// no-downgrade comparison used by every rail.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct Version {
+    /// Incremented for incompatible changes.
     pub major: u32,
+    /// Incremented for compatible feature releases.
     pub minor: u32,
+    /// Incremented for fixes; the project pads this to two digits in labels.
     pub patch: u32,
 }
 
@@ -107,7 +131,11 @@ impl Version {
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next().unwrap_or("0").parse().ok()?;
         let patch = parts.next().unwrap_or("0").parse().ok()?;
-        Some(Self { major, minor, patch })
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
     }
 
     /// This build's version.
@@ -122,6 +150,7 @@ impl Version {
 }
 
 impl fmt::Display for Version {
+    /// Formats the version as the bare `major.minor.patch` triple.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
@@ -136,9 +165,15 @@ pub enum UpdateError {
     /// No update source is configured.
     NoSource,
     /// The candidate is not strictly newer than what is installed.
-    NotNewer { installed: Version, candidate: Version },
+    NotNewer {
+        installed: Version,
+        candidate: Version,
+    },
     /// The candidate requires a newer base build than this one.
-    TooOld { installed: Version, required: Version },
+    TooOld {
+        installed: Version,
+        required: Version,
+    },
     /// The source is not an HTTPS URL (or an explicit `file://` path).
     InsecureSource(String),
     /// Fetching the manifest or artifact failed.
@@ -160,6 +195,10 @@ pub enum UpdateError {
 }
 
 impl fmt::Display for UpdateError {
+    /// Renders the refusal as a sentence a user can act on.
+    ///
+    /// These strings are surfaced verbatim in the UI and the audit log, so they
+    /// name the versions and reasons rather than classifying the error.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoSource => write!(f, "no update source is configured"),
@@ -194,6 +233,10 @@ impl std::error::Error for UpdateError {}
 /// The engine's result type.
 pub type Result<T> = std::result::Result<T, UpdateError>;
 
+/// Converts a raw I/O result into the engine's error type.
+///
+/// Exists so the pipeline can use `?` on filesystem calls without repeating the
+/// same `map_err` at every site, and so every I/O failure keeps its OS message.
 fn io<T>(result: std::io::Result<T>) -> Result<T> {
     result.map_err(|e| UpdateError::Io(e.to_string()))
 }
@@ -221,20 +264,51 @@ pub struct Manifest {
 
 impl Manifest {
     /// Validates the fields that can be checked without touching the network.
+    ///
+    /// This is the cheap gate in front of every download: a manifest that names
+    /// an unparseable version, a malformed digest, a zero length or an insecure
+    /// URL is rejected before anything is fetched or written.
+    ///
+    /// # Returns
+    ///
+    /// The parsed candidate version, so callers do not parse it a second time.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::Manifest`] for malformed fields, or
+    /// [`UpdateError::InsecureSource`] when `url` is not HTTPS/`file://`.
     pub fn validate(&self) -> Result<Version> {
         let version = Version::parse(&self.version)
             .ok_or_else(|| UpdateError::Manifest(format!("{:?} is not a version", self.version)))?;
-        if self.sha256.len() != 64 || !self.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(UpdateError::Manifest(
-                "sha256 must be 64 hexadecimal characters".to_owned(),
-            ));
-        }
-        if self.size == 0 {
-            return Err(UpdateError::Manifest("size must be greater than zero".to_owned()));
-        }
+        check_digest_shape(&self.sha256)?;
+        check_size(self.size)?;
         check_source(&self.url)?;
         Ok(version)
     }
+}
+
+/// Rejects a digest that cannot be a SHA-256 hex string.
+///
+/// The length check is what stops a truncated paste or an MD5 from being
+/// compared against a 64-character digest and silently never matching.
+fn check_digest_shape(sha256: &str) -> Result<()> {
+    let shaped = sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit());
+    if shaped {
+        return Ok(());
+    }
+    Err(UpdateError::Manifest(
+        "sha256 must be 64 hexadecimal characters".to_owned(),
+    ))
+}
+
+/// Rejects a zero-length artifact, which no build ever is.
+fn check_size(size: u64) -> Result<()> {
+    if size > 0 {
+        return Ok(());
+    }
+    Err(UpdateError::Manifest(
+        "size must be greater than zero".to_owned(),
+    ))
 }
 
 // ---- sources -----------------------------------------------------------------
@@ -249,6 +323,15 @@ pub enum Source {
 }
 
 /// Classifies a source, refusing everything insecure.
+///
+/// This is rail 2. Only `https://`, `file://` and bare absolute paths are
+/// recognised; plain `http://` is named in the error so a user who pasted it
+/// can see exactly what was refused and why.
+///
+/// # Errors
+///
+/// [`UpdateError::InsecureSource`] for any other scheme, and for an `https://`
+/// URL with no host.
 pub fn classify(source: &str) -> Result<Source> {
     let source = source.trim();
     if let Some(rest) = source.strip_prefix("https://") {
@@ -270,36 +353,50 @@ pub fn classify(source: &str) -> Result<Source> {
     Err(UpdateError::InsecureSource(source.to_owned()))
 }
 
+/// Validates a source without keeping the classified result.
+///
+/// Manifest validation only needs the refusal, not the parsed [`Source`], so
+/// this thin wrapper keeps that intent readable at the call site.
 fn check_source(source: &str) -> Result<Source> {
     classify(source)
 }
 
 /// Reads the manifest text from a source.
+///
+/// A local source is read directly; an HTTPS source goes through [`curl_stdout`]
+/// with no extra headers. The crate stays free of an HTTP dependency this way.
+///
+/// # Errors
+///
+/// [`UpdateError::InsecureSource`] for a refused scheme, or
+/// [`UpdateError::Fetch`] when the local read or `curl` fails.
 pub fn fetch_text(source: &str) -> Result<String> {
     match classify(source)? {
-        Source::File(path) => {
-            std::fs::read_to_string(&path).map_err(|e| UpdateError::Fetch(format!("{}: {e}", path.display())))
-        }
-        Source::Https(url) => {
-            let output = Command::new("curl")
-                .args(["-fsSL", "--proto", "=https", "--max-time"])
-                .arg(FETCH_TIMEOUT.as_secs().to_string())
-                .arg(&url)
-                .output()
-                .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
-            if !output.status.success() {
-                return Err(UpdateError::Fetch(format!(
-                    "curl exited with {} for {url}",
-                    output.status
-                )));
-            }
-            String::from_utf8(output.stdout).map_err(|e| UpdateError::Fetch(format!("response was not UTF-8: {e}")))
-        }
+        Source::File(path) => std::fs::read_to_string(&path)
+            .map_err(|e| UpdateError::Fetch(format!("{}: {e}", path.display()))),
+        Source::Https(url) => curl_stdout(&url, &[]),
     }
 }
 
 /// Reads `url` with extra request headers (used for the GitHub API).
+///
+/// Exists because the unauthenticated GitHub API rate-limits aggressively; the
+/// caller decides which headers (including an optional token) are sent.
 fn fetch_text_with(url: &str, headers: &[String]) -> Result<String> {
+    curl_stdout(url, headers)
+}
+
+/// Runs `curl` with the project's fixed safety flags and returns stdout.
+///
+/// `-f` makes an HTTP error a failure instead of an HTML body, `-sS` keeps the
+/// output quiet but leaves real errors visible, `--proto =https` refuses a
+/// redirect to a plaintext URL, and `--max-time` bounds a hung transfer.
+///
+/// # Errors
+///
+/// [`UpdateError::Fetch`] when `curl` is missing, exits non-zero, or answers
+/// with something that is not UTF-8.
+fn curl_stdout(url: &str, headers: &[String]) -> Result<String> {
     let mut command = Command::new("curl");
     command.args(["-fsSL", "--proto", "=https", "--max-time"]);
     command.arg(FETCH_TIMEOUT.as_secs().to_string());
@@ -311,18 +408,28 @@ fn fetch_text_with(url: &str, headers: &[String]) -> Result<String> {
         .output()
         .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
     if !output.status.success() {
-        return Err(UpdateError::Fetch(format!("curl exited with {} for {url}", output.status)));
+        return Err(UpdateError::Fetch(format!(
+            "curl exited with {} for {url}",
+            output.status
+        )));
     }
-    String::from_utf8(output.stdout).map_err(|e| UpdateError::Fetch(format!("response was not UTF-8: {e}")))
+    String::from_utf8(output.stdout)
+        .map_err(|e| UpdateError::Fetch(format!("response was not UTF-8: {e}")))
 }
 
 // ---- GitHub releases ---------------------------------------------------------
 
 /// One release asset as the GitHub API describes it.
+///
+/// Only the fields the updater acts on are modelled; everything else in the
+/// API response is ignored, so a new GitHub field cannot break a release.
 #[derive(Clone, Debug, Deserialize)]
 struct GhAsset {
+    /// File name, e.g. `winxp-linux-x86_64` or its `.sha256` sibling.
     name: String,
+    /// Direct download URL, always HTTPS on GitHub.
     browser_download_url: String,
+    /// Reported length; cross-checked against the manifest before install.
     #[serde(default)]
     size: u64,
     /// GitHub reports `sha256:<hex>` here for uploaded assets.
@@ -333,27 +440,42 @@ struct GhAsset {
 /// One release as the GitHub API describes it.
 #[derive(Clone, Debug, Deserialize)]
 struct GhRelease {
+    /// Git tag, parsed as the candidate version.
     tag_name: String,
+    /// Human title, prepended to the notes shown in the UI.
     #[serde(default)]
     name: Option<String>,
+    /// Release description; also carries `min-winexp:` when present.
     #[serde(default)]
     body: String,
+    /// Drafts are never installable.
     #[serde(default)]
     draft: bool,
+    /// Marked in the notes so a tester knows what they installed.
     #[serde(default)]
     prerelease: bool,
+    /// Uploaded files; the installable build is picked out of these.
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
 /// A release selected from the API, before its digest has been confirmed.
+///
+/// This is the last structure that still knows about GitHub: turning it into a
+/// [`Manifest`] is where the source stops mattering to the rest of the engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedRelease {
+    /// Parsed tag, used for ordering releases.
     pub version: Version,
+    /// Original tag text, shown to the user and used in audit entries.
     pub tag: String,
+    /// Title, pre-release marker and body, truncated for display.
     pub notes: String,
+    /// Asset file name, needed to match a `.sha256` sibling's contents.
     pub asset: String,
+    /// This asset's download URL.
     pub url: String,
+    /// Reported artifact length in bytes.
     pub size: u64,
     /// The `sha256:<hex>` GitHub reported, normalised to bare lowercase hex.
     pub digest: Option<String>,
@@ -379,6 +501,11 @@ pub fn default_source() -> String {
     format!("github:{}", configured_repo())
 }
 
+/// The request headers for the GitHub API.
+///
+/// An optional `WINXP_GITHUB_TOKEN` (or `GITHUB_TOKEN`) lifts the anonymous
+/// 60-requests-per-hour limit; without one, checking updates a few times a day
+/// still works but a CI loop would not.
 fn github_headers() -> Vec<String> {
     let mut headers = vec![
         "Accept: application/vnd.github+json".to_owned(),
@@ -410,20 +537,26 @@ fn digest_hex(digest: &str) -> Option<String> {
 }
 
 /// Which asset of a release is the installable build.
+///
+/// The conventional name wins outright; otherwise the first `winxp*` asset that
+/// is not a checksum, manifest or signature is accepted, so a renamed build
+/// still installs while its sidecar files never do.
 fn pick_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
-    if let Some(exact) = assets.iter().find(|asset| asset.name == GITHUB_ASSET) {
-        return Some(exact);
-    }
-    assets.iter().find(|asset| {
-        let name = asset.name.to_ascii_lowercase();
-        name.starts_with("winxp")
-            && !name.ends_with(".sha256")
-            && !name.ends_with(".json")
-            && !name.ends_with(".sig")
-            && !name.ends_with(".asc")
-    })
+    let exact = assets.iter().find(|asset| asset.name == GITHUB_ASSET);
+    exact.or_else(|| assets.iter().find(|asset| is_build_asset(&asset.name)))
 }
 
+/// Whether a file name looks like the build rather than a sidecar.
+fn is_build_asset(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let sidecars = [".sha256", ".json", ".sig", ".asc"];
+    name.starts_with("winxp") && !sidecars.iter().any(|suffix| name.ends_with(suffix))
+}
+
+/// URL of the published `<asset>.sha256` sibling, when the release has one.
+///
+/// Used only when GitHub reports no digest: the checksum file is still signed by
+/// HTTPS transport and is preferable to installing unverified.
 fn checksum_sibling(assets: &[GhAsset], name: &str) -> Option<String> {
     let wanted = format!("{name}.sha256");
     assets
@@ -433,21 +566,34 @@ fn checksum_sibling(assets: &[GhAsset], name: &str) -> Option<String> {
 }
 
 /// `min-winexp: 0.2.0` in the release body is the update's minimum base build.
+///
+/// This is how a release refuses to land on a build too old to run it, without
+/// the manifest format growing a field for it.
 fn min_supported_from(body: &str) -> Option<String> {
-    body.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        if key.trim().eq_ignore_ascii_case("min-winexp") {
-            let value = value.trim().trim_start_matches('v').to_owned();
-            (!value.is_empty()).then_some(value)
-        } else {
-            None
-        }
-    })
+    body.lines().find_map(min_supported_line)
 }
 
+/// Parses one `key: value` line of a release body for the minimum base build.
+fn min_supported_line(line: &str) -> Option<String> {
+    let (key, value) = line.split_once(':')?;
+    if !key.trim().eq_ignore_ascii_case("min-winexp") {
+        return None;
+    }
+    let value = value.trim().trim_start_matches('v');
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Builds the human-readable notes shown before an install.
+///
+/// Title first, then an explicit pre-release marker, then the body — so the one
+/// fact a cautious user needs is never buried — truncated to keep the UI sane.
 fn notes_of(release: &GhRelease) -> String {
     let mut notes = String::new();
-    if let Some(name) = release.name.as_deref().filter(|name| !name.trim().is_empty()) {
+    if let Some(name) = release
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
         notes.push_str(name.trim());
         notes.push('\n');
     }
@@ -465,49 +611,75 @@ fn notes_of(release: &GhRelease) -> String {
 pub fn select_release(json: &str) -> Result<Option<SelectedRelease>> {
     let releases: Vec<GhRelease> = serde_json::from_str(json)
         .map_err(|e| UpdateError::Manifest(format!("GitHub returned invalid JSON: {e}")))?;
+    Ok(newest_installable(releases))
+}
+
+/// Picks the highest version among the installable releases.
+///
+/// Kept as an explicit fold rather than `max_by_key` so the first release wins a
+/// tie, matching the order the API returned.
+fn newest_installable(releases: Vec<GhRelease>) -> Option<SelectedRelease> {
     let mut best: Option<SelectedRelease> = None;
-    for release in releases {
-        if release.draft {
-            continue;
-        }
-        let Some(version) = Version::parse(&release.tag_name) else {
-            continue;
-        };
-        let Some(asset) = pick_asset(&release.assets) else {
-            continue;
-        };
-        let selected = SelectedRelease {
-            version,
-            tag: release.tag_name.clone(),
-            notes: notes_of(&release),
-            asset: asset.name.clone(),
-            url: asset.browser_download_url.clone(),
-            size: asset.size,
-            digest: asset.digest.as_deref().and_then(digest_hex),
-            checksum_url: checksum_sibling(&release.assets, &asset.name),
-        };
-        if best.as_ref().map(|best| selected.version > best.version).unwrap_or(true) {
-            best = Some(selected);
+    for candidate in releases.into_iter().filter_map(selected_release) {
+        let is_newer = best
+            .as_ref()
+            .map(|best: &SelectedRelease| candidate.version > best.version)
+            .unwrap_or(true);
+        if is_newer {
+            best = Some(candidate);
         }
     }
-    Ok(best)
+    best
+}
+
+/// Converts one API release into a candidate, skipping what cannot install.
+///
+/// A draft, a tag that is not a version, and a release with no build asset all
+/// yield `None` silently: these are ordinary states of a repository, not errors.
+fn selected_release(release: GhRelease) -> Option<SelectedRelease> {
+    if release.draft {
+        return None;
+    }
+    let version = Version::parse(&release.tag_name)?;
+    let asset = pick_asset(&release.assets)?;
+    Some(SelectedRelease {
+        version,
+        tag: release.tag_name.clone(),
+        notes: notes_of(&release),
+        asset: asset.name.clone(),
+        url: asset.browser_download_url.clone(),
+        size: asset.size,
+        digest: asset.digest.as_deref().and_then(digest_hex),
+        checksum_url: checksum_sibling(&release.assets, &asset.name),
+    })
 }
 
 /// Reads a `<asset>.sha256` file (`<hex>  <name>`, or just the hex).
 pub fn parse_checksum(text: &str, asset: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let hex = fields.next()?;
-        let hex = hex.trim().to_ascii_lowercase();
-        if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        match fields.next() {
-            // Some checksum files name the file they describe; check when they do.
-            Some(name) => (name == asset || name.trim_start_matches('*') == asset).then_some(hex),
-            None => Some(hex),
-        }
-    })
+    text.lines()
+        .find_map(|line| parse_checksum_line(line, asset))
+}
+
+/// Parses one line of a checksum file, insisting it describes `asset`.
+///
+/// A checksum file can list several artifacts; accepting the wrong line would
+/// verify the wrong build, so a named file that does not match is rejected
+/// outright. `sha256sum` marks binary mode with a leading `*`.
+fn parse_checksum_line(line: &str, asset: &str) -> Option<String> {
+    let mut fields = line.split_whitespace();
+    let hex = checksum_hex(fields.next()?)?;
+    let named = fields.next();
+    match named {
+        Some(name) if name != asset && name.trim_start_matches('*') != asset => None,
+        _ => Some(hex),
+    }
+}
+
+/// Normalises a checksum field, accepting only a full SHA-256 in hex.
+fn checksum_hex(field: &str) -> Option<String> {
+    let hex = field.trim().to_ascii_lowercase();
+    let shaped = hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit());
+    shaped.then_some(hex)
 }
 
 /// The newest release on GitHub, before any version rail is applied. This is the
@@ -523,41 +695,63 @@ pub fn github_manifest(repo: &str) -> Result<Option<Manifest>> {
     let Some(selected) = latest_release(repo)? else {
         return Ok(None);
     };
-    // Rail 3 for GitHub: an asset is only installable when its digest is known.
-    let sha256 = match selected.digest.clone() {
-        Some(digest) => digest,
-        None => match selected.checksum_url.as_deref() {
-            Some(url) => fetch_text(url)
-                .ok()
-                .and_then(|text| parse_checksum(&text, &selected.asset))
-                .ok_or_else(|| {
-                    UpdateError::Manifest(format!(
-                        "release {} publishes no usable SHA-256 for {}; refusing to install it unverified",
-                        selected.tag, selected.asset
-                    ))
-                })?,
-            None => {
-                return Err(UpdateError::Manifest(format!(
-                    "release {} publishes no SHA-256 for {}; refusing to install it unverified",
-                    selected.tag, selected.asset
-                )))
-            }
-        },
-    };
-    let min_supported = min_supported_from(&selected.notes);
     let manifest = Manifest {
         version: selected.version.to_string(),
-        url: selected.url,
-        sha256,
+        url: selected.url.clone(),
+        sha256: resolve_digest(&selected)?,
         size: selected.size,
-        notes: selected.notes,
-        min_supported,
+        notes: selected.notes.clone(),
+        min_supported: min_supported_from(&selected.notes),
     };
     manifest.validate()?;
     Ok(Some(manifest))
 }
 
+/// Resolves the artifact digest, refusing the release when none is published.
+///
+/// Rail 3 for GitHub: a build without a digest is not installable at all, so a
+/// compromised or mis-uploaded asset cannot be installed unverified. The
+/// published `<asset>.sha256` sibling is the fallback, and a failed or unusable
+/// checksum read is reported as the same refusal rather than as a fetch bug.
+fn resolve_digest(selected: &SelectedRelease) -> Result<String> {
+    if let Some(digest) = selected.digest.clone() {
+        return Ok(digest);
+    }
+    let Some(url) = selected.checksum_url.as_deref() else {
+        return Err(unverified_release(selected, false));
+    };
+    let published = fetch_text(url)
+        .ok()
+        .and_then(|text| parse_checksum(&text, &selected.asset));
+    published.ok_or_else(|| unverified_release(selected, true))
+}
+
+/// The refusal used when a release publishes no digest at all.
+///
+/// `had_checksum_file` distinguishes "the release published nothing" from "the
+/// checksum file existed but was unusable", which is what a maintainer needs to
+/// know to fix their release.
+fn unverified_release(selected: &SelectedRelease, had_checksum_file: bool) -> UpdateError {
+    let what = if had_checksum_file {
+        "no usable SHA-256"
+    } else {
+        "no SHA-256"
+    };
+    UpdateError::Manifest(format!(
+        "release {} publishes {what} for {}; refusing to install it unverified",
+        selected.tag, selected.asset
+    ))
+}
+
 /// Copies an artifact (or a local file) to `dest`.
+///
+/// The download lands directly at `dest` rather than in memory: builds are tens
+/// of megabytes, and rail 3 hashes the file from disk afterwards anyway.
+///
+/// # Errors
+///
+/// [`UpdateError::Fetch`] when the copy or `curl` fails, or
+/// [`UpdateError::Io`] when `dest`'s directory cannot be created.
 pub fn fetch_file(url: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         io(std::fs::create_dir_all(parent))?;
@@ -565,23 +759,32 @@ pub fn fetch_file(url: &str, dest: &Path) -> Result<()> {
     match classify(url)? {
         Source::File(path) => {
             io(std::fs::copy(&path, dest))?;
+            Ok(())
         }
-        Source::Https(url) => {
-            let status = Command::new("curl")
-                .args(["-fsSL", "--proto", "=https", "--max-time"])
-                .arg(FETCH_TIMEOUT.as_secs().to_string())
-                .arg("-o")
-                .arg(dest)
-                .arg(&url)
-                .status()
-                .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
-            if !status.success() {
-                let _ = std::fs::remove_file(dest);
-                return Err(UpdateError::Fetch(format!("curl exited with {status} for {url}")));
-            }
-        }
+        Source::Https(url) => curl_download(&url, dest),
     }
-    Ok(())
+}
+
+/// Downloads `url` to `dest`, removing a partial file when the transfer fails.
+///
+/// Leaving a truncated file behind would let a later run mistake it for a
+/// completed download; the cleanup is part of the failure path, not an extra.
+fn curl_download(url: &str, dest: &Path) -> Result<()> {
+    let status = Command::new("curl")
+        .args(["-fsSL", "--proto", "=https", "--max-time"])
+        .arg(FETCH_TIMEOUT.as_secs().to_string())
+        .arg("-o")
+        .arg(dest)
+        .arg(url)
+        .status()
+        .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
+    if status.success() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(dest);
+    Err(UpdateError::Fetch(format!(
+        "curl exited with {status} for {url}"
+    )))
 }
 
 // ---- paths -------------------------------------------------------------------
@@ -593,18 +796,22 @@ pub fn updates_dir() -> PathBuf {
         .unwrap_or_else(|| data_dir().join("updates"))
 }
 
+/// Where a verified download waits between `stage` and the next launch.
 fn staging_dir() -> PathBuf {
     updates_dir().join("staging")
 }
 
+/// Where replaced binaries are kept so `--rollback` can restore them.
 fn backups_dir() -> PathBuf {
     updates_dir().join("backups")
 }
 
+/// The marker naming the one staged update.
 fn pending_path() -> PathBuf {
     updates_dir().join("pending.json")
 }
 
+/// The audit log document.
 fn log_path() -> PathBuf {
     updates_dir().join("update-log.json")
 }
@@ -612,12 +819,19 @@ fn log_path() -> PathBuf {
 // ---- the audit log -----------------------------------------------------------
 
 /// One audited action.
+///
+/// The log is the only place a user can find out why an update did not happen,
+/// so entries are written for refusals as well as successes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogEntry {
+    /// Local time of the action, `YYYY-MM-DD HH:MM:SS`.
     pub at: String,
+    /// Short verb naming the stage: `check`, `stage`, `apply`, `rollback`.
     pub action: String,
+    /// The version the action concerned, when it has one.
     #[serde(default)]
     pub version: Option<String>,
+    /// Human explanation, including the refusal reason verbatim.
     #[serde(default)]
     pub detail: String,
 }
@@ -631,42 +845,64 @@ pub fn log_entries() -> Vec<LogEntry> {
 }
 
 /// Appends one audited action.
+///
+/// Logging is best-effort by design: a full disk must not turn a successful
+/// apply into an apparent failure, so every write error here is ignored.
+///
+/// # Side effects
+///
+/// Rewrites `updates/update-log.json`, newest entry first.
 pub fn audit(action: &str, version: Option<&str>, detail: &str) {
     let mut entries = log_entries();
-    entries.insert(
-        0,
-        LogEntry {
-            at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            action: action.to_owned(),
-            version: version.map(str::to_owned),
-            detail: detail.to_owned(),
-        },
-    );
+    entries.insert(0, log_entry(action, version, detail));
     entries.truncate(LOG_LIMIT);
-    if let Some(parent) = log_path().parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&entries) {
-        let _ = write_atomic(&log_path(), json.as_bytes());
+    let Ok(json) = serde_json::to_string_pretty(&entries) else {
+        return;
+    };
+    let _ = write_atomic(&log_path(), json.as_bytes());
+}
+
+/// Builds one log entry stamped with the current local time.
+fn log_entry(action: &str, version: Option<&str>, detail: &str) -> LogEntry {
+    LogEntry {
+        at: now_stamp(),
+        action: action.to_owned(),
+        version: version.map(str::to_owned),
+        detail: detail.to_owned(),
     }
 }
 
 // ---- staging -----------------------------------------------------------------
 
 /// A staged, verified update waiting for the next launch.
+///
+/// This marker is the contract between `stage` and `apply_pending`: it carries
+/// everything the apply step needs to re-verify the artifact without the network
+/// or the original manifest.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pending {
+    /// Version the artifact claims, re-parsed at apply time.
     pub version: String,
+    /// Expected SHA-256, re-hashed before the swap.
     pub sha256: String,
+    /// Expected byte length, re-checked before the swap.
     pub size: u64,
+    /// Absolute path of the verified download.
     pub staged: PathBuf,
+    /// Release notes, kept so the startup notice can be specific.
     #[serde(default)]
     pub notes: String,
+    /// When it was staged, for the `--update-status` document.
     #[serde(default)]
     pub staged_at: String,
 }
 
 /// The staged update, if any.
+///
+/// # Returns
+///
+/// `None` for a missing, unreadable or malformed marker: an update that cannot
+/// be described cannot be applied, and refusing it is safer than guessing.
 pub fn pending() -> Option<Pending> {
     std::fs::read_to_string(pending_path())
         .ok()
@@ -678,23 +914,42 @@ pub fn pending() -> Option<Pending> {
 pub fn evaluate(manifest: &Manifest) -> Result<Option<Manifest>> {
     let candidate = manifest.validate()?;
     let installed = Version::current();
-
-    // Rail 1: never downgrade (and refuse an identical version).
-    if !candidate.is_newer_than(&installed) {
-        audit("check", Some(&manifest.version), "refused: not newer");
-        return Err(UpdateError::NotNewer { installed, candidate });
-    }
-    // Rail 8b: refuse an update that needs a newer base than this build.
-    if let Some(required) = manifest.min_supported.as_deref() {
-        let required = Version::parse(required)
-            .ok_or_else(|| UpdateError::Manifest(format!("{required:?} is not a version")))?;
-        if installed < required {
-            audit("check", Some(&manifest.version), "refused: base too old");
-            return Err(UpdateError::TooOld { installed, required });
-        }
-    }
+    require_newer(candidate, installed, &manifest.version)?;
+    require_supported_base(manifest, installed)?;
     audit("check", Some(&manifest.version), "offer accepted");
     Ok(Some(manifest.clone()))
+}
+
+/// Rail 1: the candidate must be strictly newer than the running build.
+///
+/// An equal version is refused on purpose: it is the classic way a re-published
+/// tag silently replaces a working install with a different binary.
+fn require_newer(candidate: Version, installed: Version, manifest_version: &str) -> Result<()> {
+    if candidate.is_newer_than(&installed) {
+        return Ok(());
+    }
+    audit("check", Some(manifest_version), "refused: not newer");
+    Err(UpdateError::NotNewer {
+        installed,
+        candidate,
+    })
+}
+
+/// Rail 8b: the update must not require a newer base build than this one.
+fn require_supported_base(manifest: &Manifest, installed: Version) -> Result<()> {
+    let Some(required) = manifest.min_supported.as_deref() else {
+        return Ok(());
+    };
+    let required = Version::parse(required)
+        .ok_or_else(|| UpdateError::Manifest(format!("{required:?} is not a version")))?;
+    if installed >= required {
+        return Ok(());
+    }
+    audit("check", Some(&manifest.version), "refused: base too old");
+    Err(UpdateError::TooOld {
+        installed,
+        required,
+    })
 }
 
 /// Fetches the manifest and decides whether it may be installed.
@@ -705,25 +960,39 @@ pub fn evaluate(manifest: &Manifest) -> Result<Option<Manifest>> {
 /// than an error, because it is the normal state of a current install.
 pub fn check(source: &str) -> Result<Option<Manifest>> {
     if let Some(repo) = source.trim().strip_prefix("github:") {
-        let Some(manifest) = github_manifest(repo)? else {
-            return Ok(None);
-        };
-        return match evaluate(&manifest) {
-            Err(UpdateError::NotNewer { installed, candidate }) => {
-                audit(
-                    "check",
-                    Some(&manifest.version),
-                    &format!("up to date: GitHub's newest is {candidate}, installed is {installed}"),
-                );
-                Ok(None)
-            }
-            other => other,
-        };
+        return check_github(repo);
     }
-    let text = fetch_text(source)?;
-    let manifest: Manifest = serde_json::from_str(&text)
-        .map_err(|e| UpdateError::Manifest(format!("not valid JSON: {e}")))?;
+    let manifest = read_manifest(source)?;
     evaluate(&manifest)
+}
+
+/// The GitHub branch of [`check`].
+///
+/// Here "not newer" is not an error: it is the normal state of an up-to-date
+/// install, so it collapses to `Ok(None)` and is recorded as such in the audit
+/// log — including the version GitHub currently offers.
+fn check_github(repo: &str) -> Result<Option<Manifest>> {
+    let Some(manifest) = github_manifest(repo)? else {
+        return Ok(None);
+    };
+    match evaluate(&manifest) {
+        Err(UpdateError::NotNewer {
+            installed,
+            candidate,
+        }) => {
+            let detail =
+                format!("up to date: GitHub's newest is {candidate}, installed is {installed}");
+            audit("check", Some(&manifest.version), &detail);
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+/// Fetches and parses a plain `manifest.json` source.
+fn read_manifest(source: &str) -> Result<Manifest> {
+    let text = fetch_text(source)?;
+    serde_json::from_str(&text).map_err(|e| UpdateError::Manifest(format!("not valid JSON: {e}")))
 }
 
 /// The "already up to date" case, for the UI's status line.
@@ -735,74 +1004,146 @@ pub fn check_status(source: &str) -> std::result::Result<Option<Manifest>, Updat
 }
 
 /// Downloads, verifies and stages an update. Nothing installed is touched.
+///
+/// The sequence is the whole promise of this module, in order: refuse a second
+/// pending update, prove the binary is replaceable, prove there is room, fetch,
+/// verify (deleting the download on failure), mark it executable, then record
+/// the marker that a later launch acts on.
+///
+/// # Errors
+///
+/// Any of the staging rails: [`UpdateError::AlreadyPending`],
+/// [`UpdateError::NotWritable`], [`UpdateError::NotEnoughSpace`],
+/// [`UpdateError::Fetch`] or [`UpdateError::Integrity`].
 pub fn stage(manifest: &Manifest) -> Result<Pending> {
     let version = manifest.validate()?;
-    // Rail 7: only one update at a time.
-    if let Some(existing) = pending() {
-        return Err(UpdateError::AlreadyPending(existing.version));
-    }
+    reject_if_pending()?;
     let target = current_exe()?;
     ensure_replaceable(&target)?;
-    // Rail 8a: enough room for the artifact (and the backup we will make later).
     check_space(&target, manifest.size + SLACK)?;
-
-    let staged = staging_dir().join(format!("winxp-{version}"));
-    if staged.exists() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    fetch_file(&manifest.url, &staged)?;
-    // Rail 3: size + SHA-256, and delete the download when it fails.
-    if let Err(error) = verify_artifact(&staged, manifest) {
-        let _ = std::fs::remove_file(&staged);
-        audit("stage", Some(&manifest.version), &format!("rejected: {error}"));
-        return Err(error);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        io(std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))?;
-    }
-
+    let staged = download_verified(manifest, version)?;
     let pending = Pending {
         version: manifest.version.clone(),
         sha256: manifest.sha256.clone(),
         size: manifest.size,
         staged,
         notes: manifest.notes.clone(),
-        staged_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        staged_at: now_stamp(),
     };
-    let json = serde_json::to_string_pretty(&pending).map_err(|e| UpdateError::Io(e.to_string()))?;
-    write_atomic(&pending_path(), json.as_bytes())?;
+    record_pending(&pending)?;
     audit("stage", Some(&pending.version), "verified and staged");
     Ok(pending)
 }
 
-/// Checks the artifact's length and digest against the manifest.
+/// Rail 7: refuses to stage while another update is already waiting.
+///
+/// One marker means one candidate; two pending files would make the apply step
+/// non-deterministic about which build wins.
+fn reject_if_pending() -> Result<()> {
+    match pending() {
+        Some(existing) => Err(UpdateError::AlreadyPending(existing.version)),
+        None => Ok(()),
+    }
+}
+
+/// Downloads the artifact and returns its path only after it verified.
+///
+/// Rail 3 lives here: a size or digest mismatch deletes the download and is
+/// audited, so a corrupt file can never survive long enough to be applied.
+fn download_verified(manifest: &Manifest, version: Version) -> Result<PathBuf> {
+    let staged = staging_dir().join(format!("winxp-{version}"));
+    if staged.exists() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    fetch_file(&manifest.url, &staged)?;
+    if let Err(error) = verify_artifact(&staged, manifest) {
+        let _ = std::fs::remove_file(&staged);
+        audit(
+            "stage",
+            Some(&manifest.version),
+            &format!("rejected: {error}"),
+        );
+        return Err(error);
+    }
+    make_executable(&staged)?;
+    Ok(staged)
+}
+
+/// Writes the pending marker atomically, so a crash cannot half-write it.
+fn record_pending(pending: &Pending) -> Result<()> {
+    let json = serde_json::to_string_pretty(pending).map_err(|e| UpdateError::Io(e.to_string()))?;
+    write_atomic(&pending_path(), json.as_bytes())
+}
+
+/// The timestamp format used in markers and audit entries.
+fn now_stamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Grants a file execute permission on Unix; a no-op elsewhere.
+///
+/// Every artifact becomes an executable, so this runs on the staged copy (so
+/// the self-check can run it) and again on the swap copy.
+fn make_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        io(std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(0o755),
+        ))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Checks the artifact's length, digest and shape against the manifest.
+///
+/// All three are needed: a length catches a truncated transfer, the digest
+/// catches substituted content, and the executable check catches a well-formed
+/// HTML error page that a proxy served with a matching length.
+///
+/// # Errors
+///
+/// [`UpdateError::Integrity`] naming which check failed.
 pub fn verify_artifact(path: &Path, manifest: &Manifest) -> Result<()> {
     let meta = io(std::fs::metadata(path))?;
     if meta.len() != manifest.size {
-        return Err(UpdateError::Integrity(format!(
-            "size mismatch: manifest says {} bytes, artifact is {} bytes",
-            manifest.size,
-            meta.len()
-        )));
+        return Err(size_mismatch(manifest.size, meta.len()));
     }
-    // A build that is neither an ELF binary nor a script — an HTML error page
-    // from a proxy, a truncated download, a text file someone renamed — is a
-    // mismatch, not a build: artifacts here always become executables.
     let digest = sha256_file(path)?;
     if !digest.eq_ignore_ascii_case(&manifest.sha256) {
-        return Err(UpdateError::Integrity(format!(
-            "SHA-256 mismatch: manifest says {}, artifact is {digest}",
-            manifest.sha256
-        )));
+        return Err(digest_mismatch(&manifest.sha256, &digest));
     }
-    if !looks_executable(path)? {
-        return Err(UpdateError::Integrity(
-            "the artifact is not an executable (no ELF header and no `#!` line)".to_owned(),
-        ));
+    require_executable(path)
+}
+
+/// The integrity error for a length that disagrees with the manifest.
+fn size_mismatch(expected: u64, actual: u64) -> UpdateError {
+    UpdateError::Integrity(format!(
+        "size mismatch: manifest says {expected} bytes, artifact is {actual} bytes"
+    ))
+}
+
+/// The integrity error for a digest that disagrees with the manifest.
+fn digest_mismatch(expected: &str, actual: &str) -> UpdateError {
+    UpdateError::Integrity(format!(
+        "SHA-256 mismatch: manifest says {expected}, artifact is {actual}"
+    ))
+}
+
+/// Refuses an artifact that is neither an ELF binary nor a `#!` script.
+///
+/// Artifacts always become executables, so anything else — an HTML error page, a
+/// truncated download, a renamed text file — is a mismatch, not a build.
+fn require_executable(path: &Path) -> Result<()> {
+    if looks_executable(path)? {
+        return Ok(());
     }
-    Ok(())
+    Err(UpdateError::Integrity(
+        "the artifact is not an executable (no ELF header and no `#!` line)".to_owned(),
+    ))
 }
 
 /// Whether a file starts like something the shell or kernel can execute.
@@ -838,28 +1179,77 @@ pub enum Applied {
     /// The swap succeeded.
     Updated { from: Version, to: Version },
     /// The swap was undone because the new build failed its self-check.
-    RolledBack { from: Version, to: Version, reason: String },
+    RolledBack {
+        from: Version,
+        to: Version,
+        reason: String,
+    },
 }
 
 /// Applies a staged update. Called once at startup, before the GUI exists, and
 /// also reachable as `--apply-update`.
+///
+/// This is the only function that replaces the running binary, so every rail is
+/// re-checked here even though staging already did it: the staged file has sat
+/// on disk for up to a whole session and may have been tampered with or
+/// truncated since. See the module header for the rail numbering.
+///
+/// # Errors
+///
+/// [`UpdateError::NotNewer`] when the build changed underneath the marker,
+/// [`UpdateError::Integrity`] when the artifact or the new binary fails, or an
+/// I/O error when the swap cannot be completed.
 pub fn apply_pending() -> Result<Applied> {
     let Some(pending) = pending() else {
         return Ok(Applied::None);
     };
     let from = Version::current();
-    let to = Version::parse(&pending.version)
-        .ok_or_else(|| UpdateError::Manifest(format!("{:?} is not a version", pending.version)))?;
+    let to = staged_version(&pending)?;
+    require_still_newer(&pending, to, from)?;
+    verify_still_intact(&pending)?;
+    let target = current_exe()?;
+    ensure_replaceable(&target)?;
 
-    // Rail 1, re-checked at the last moment: a staged update must still be newer
-    // than the binary that is about to install it.
-    if !to.is_newer_than(&from) {
-        clear_pending();
-        audit("apply", Some(&pending.version), "refused at apply time: not newer");
-        return Err(UpdateError::NotNewer { installed: from, candidate: to });
+    // Rail 6a: the staged build must prove it runs before it is trusted.
+    if !self_check(&pending.staged, &to) {
+        return Err(reject_failed_self_check(&pending));
     }
 
-    // Rail 3, again: the artifact on disk must still match its manifest.
+    let backup = back_up_current(&target, from)?;
+    swap_in(&pending, &target)?;
+    finish_swap(&pending, &target, &backup, from, to)
+}
+
+/// Parses the version recorded in the pending marker.
+fn staged_version(pending: &Pending) -> Result<Version> {
+    Version::parse(&pending.version)
+        .ok_or_else(|| UpdateError::Manifest(format!("{:?} is not a version", pending.version)))
+}
+
+/// Rail 1 at apply time: the staged build must still be newer than ours.
+///
+/// The marker is cleared on refusal, because it can never become valid again.
+fn require_still_newer(pending: &Pending, to: Version, from: Version) -> Result<()> {
+    if to.is_newer_than(&from) {
+        return Ok(());
+    }
+    clear_pending();
+    audit(
+        "apply",
+        Some(&pending.version),
+        "refused at apply time: not newer",
+    );
+    Err(UpdateError::NotNewer {
+        installed: from,
+        candidate: to,
+    })
+}
+
+/// Rail 3 at apply time: re-hash the staged artifact against its marker.
+///
+/// A mismatch clears the marker and deletes nothing else: the file is already
+/// untrustworthy, and the next check will stage a fresh copy.
+fn verify_still_intact(pending: &Pending) -> Result<()> {
     let manifest = Manifest {
         version: pending.version.clone(),
         url: String::new(),
@@ -870,92 +1260,147 @@ pub fn apply_pending() -> Result<Applied> {
     };
     if let Err(error) = verify_artifact(&pending.staged, &manifest) {
         clear_pending();
-        audit("apply", Some(&pending.version), &format!("rejected: {error}"));
+        audit(
+            "apply",
+            Some(&pending.version),
+            &format!("rejected: {error}"),
+        );
         return Err(error);
     }
+    Ok(())
+}
 
-    // Rail 6a: the staged build must prove it runs before it is trusted.
-    if !self_check(&pending.staged, &to) {
-        let _ = std::fs::remove_file(&pending.staged);
-        clear_pending();
-        let detail = "the downloaded build failed its self-check (--version)";
-        audit("apply", Some(&pending.version), detail);
-        return Err(UpdateError::Integrity(detail.to_owned()));
-    }
+/// Handles a staged build that cannot answer `--version`.
+///
+/// The download is deleted, the marker cleared and the refusal audited; the
+/// installed build was never touched.
+fn reject_failed_self_check(pending: &Pending) -> UpdateError {
+    let _ = std::fs::remove_file(&pending.staged);
+    clear_pending();
+    let detail = "the downloaded build failed its self-check (--version)";
+    audit("apply", Some(&pending.version), detail);
+    UpdateError::Integrity(detail.to_owned())
+}
 
-    let target = current_exe()?;
-    ensure_replaceable(&target)?;
-
-    // Rail 5: back up what we are about to replace.
+/// Rail 5: copies the binary being replaced into `updates/backups/`.
+///
+/// This is what makes `--rollback` always possible, so it happens before the
+/// swap and its failure aborts the update.
+fn back_up_current(target: &Path, from: Version) -> Result<PathBuf> {
     let backup = backups_dir().join(format!("winxp-{from}"));
     io(std::fs::create_dir_all(backups_dir()))?;
-    io(std::fs::copy(&target, &backup))?;
+    io(std::fs::copy(target, &backup))?;
+    Ok(backup)
+}
 
-    // Rail 4: swap via a same-directory rename, so it is atomic.
+/// Rail 4: installs the staged file by renaming a same-directory sibling.
+///
+/// `rename` is atomic within a filesystem, so the binary is never missing and
+/// never half-written; the copy exists because the staged file may live on a
+/// different filesystem.
+fn swap_in(pending: &Pending, target: &Path) -> Result<()> {
     let staged_next = target.with_extension("winexp-new");
     io(std::fs::copy(&pending.staged, &staged_next))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        io(std::fs::set_permissions(&staged_next, std::fs::Permissions::from_mode(0o755)))?;
-    }
-    io(std::fs::rename(&staged_next, &target))?;
+    make_executable(&staged_next)?;
+    io(std::fs::rename(&staged_next, target))
+}
 
-    // Rail 6b: if the swap left a binary that cannot even report its version,
-    // put the backup back.
-    if !self_check(&target, &to) {
-        io(std::fs::copy(&backup, &target))?;
+/// Rail 6b: confirms the new binary runs, or restores the backup.
+fn finish_swap(
+    pending: &Pending,
+    target: &Path,
+    backup: &Path,
+    from: Version,
+    to: Version,
+) -> Result<Applied> {
+    if self_check(target, &to) {
         clear_pending();
-        let detail = "the new build failed its self-check after the swap; the backup was restored";
-        audit("rollback", Some(&pending.version), detail);
-        return Ok(Applied::RolledBack { from, to, reason: detail.to_owned() });
+        audit("apply", Some(&pending.version), "applied successfully");
+        return Ok(Applied::Updated { from, to });
     }
-
+    io(std::fs::copy(backup, target))?;
     clear_pending();
-    audit("apply", Some(&pending.version), "applied successfully");
-    Ok(Applied::Updated { from, to })
+    let detail = "the new build failed its self-check after the swap; the backup was restored";
+    audit("rollback", Some(&pending.version), detail);
+    Ok(Applied::RolledBack {
+        from,
+        to,
+        reason: detail.to_owned(),
+    })
 }
 
 /// Restores the newest backup older than the running build.
+///
+/// Rollback is deliberately undoable: the build being replaced is copied into
+/// the backup directory first, so a bad rollback is itself a rollback away from
+/// being fixed.
+///
+/// # Errors
+///
+/// [`UpdateError::NothingToRollBack`] when no other backup exists, or an I/O/
+/// writability error when the restore cannot be completed.
 pub fn rollback() -> Result<Version> {
     let target = current_exe()?;
     let current = Version::current();
-    let mut candidates: Vec<(Version, PathBuf)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(backups_dir()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix("winxp-") else {
-                continue;
-            };
-            let Some(version) = Version::parse(rest) else {
-                continue;
-            };
-            if version != current {
-                candidates.push((version, entry.path()));
-            }
-        }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let Some((version, backup)) = candidates.into_iter().next() else {
+    let Some((version, backup)) = newest_backup_excluding(current) else {
         return Err(UpdateError::NothingToRollBack);
     };
     ensure_replaceable(&target)?;
-    // Keep the build being replaced, so a rollback is itself undoable.
-    let keep = backups_dir().join(format!("winxp-{current}"));
-    if !keep.exists() {
-        io(std::fs::create_dir_all(backups_dir()))?;
-        io(std::fs::copy(&target, &keep))?;
-    }
-    let next = target.with_extension("winexp-rollback");
-    io(std::fs::copy(&backup, &next))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        io(std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)))?;
-    }
-    io(std::fs::rename(&next, &target))?;
-    audit("rollback", Some(&version.to_string()), "restored from backup");
+    keep_current(&target, current)?;
+    install_backup(&backup, &target)?;
+    audit(
+        "rollback",
+        Some(&version.to_string()),
+        "restored from backup",
+    );
     Ok(version)
+}
+
+/// The highest-versioned backup that is not the running build.
+fn newest_backup_excluding(current: Version) -> Option<(Version, PathBuf)> {
+    let mut candidates = versioned_backups(current);
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    candidates.into_iter().next()
+}
+
+/// Every backup file whose name parses as a version other than `current`.
+///
+/// Unreadable directories and foreign file names are skipped rather than
+/// reported: a user cannot fix a stray file, and rollback should still work.
+fn versioned_backups(current: Version) -> Vec<(Version, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(backups_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| backup_entry(&entry, current))
+        .collect()
+}
+
+/// Reads one directory entry as `winxp-<version>` backup, if it is one.
+fn backup_entry(entry: &std::fs::DirEntry, current: Version) -> Option<(Version, PathBuf)> {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    let version = Version::parse(name.strip_prefix("winxp-")?)?;
+    (version != current).then(|| (version, entry.path()))
+}
+
+/// Keeps a copy of the build being replaced, so the rollback is reversible.
+fn keep_current(target: &Path, current: Version) -> Result<()> {
+    let keep = backups_dir().join(format!("winxp-{current}"));
+    if keep.exists() {
+        return Ok(());
+    }
+    io(std::fs::create_dir_all(backups_dir()))?;
+    io(std::fs::copy(target, &keep))?;
+    Ok(())
+}
+
+/// Installs `backup` over `target` through the same atomic rename as an update.
+fn install_backup(backup: &Path, target: &Path) -> Result<()> {
+    let next = target.with_extension("winexp-rollback");
+    io(std::fs::copy(backup, &next))?;
+    make_executable(&next)?;
+    io(std::fs::rename(&next, target))
 }
 
 /// Forgets the staged update (used by tests and by a manual cancel).
@@ -979,40 +1424,64 @@ pub fn current_exe() -> Result<PathBuf> {
 /// crashes, prints nonsense or *hangs* is treated as broken rather than
 /// trusted, and is killed so startup cannot hang with it.
 pub fn self_check(binary: &Path, expected: &Version) -> bool {
+    let Some(mut child) = spawn_version_probe(binary) else {
+        return false;
+    };
+    wait_for_probe(&mut child, expected)
+}
+
+/// Starts `<binary> --version` with no stdin and captured stdout.
+///
+/// stdout is captured because the answer is the version line; stderr is dropped
+/// because a broken build's noise is not useful in the middle of startup.
+fn spawn_version_probe(binary: &Path) -> Option<std::process::Child> {
     let mut command = Command::new(binary);
-    command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     // An AppImage normally needs FUSE to mount; extracting is the portable way
     // to run one, and a self-check should not depend on a working FUSE.
     if is_appimage(binary) {
         command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
     }
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
+    command.spawn().ok()
+}
+
+/// Waits for the probe within the self-check timeout and reads its answer.
+///
+/// Polling with `try_wait` instead of blocking is what makes the timeout
+/// enforceable; a hung binary is killed rather than waited on forever.
+fn wait_for_probe(child: &mut std::process::Child, expected: &Version) -> bool {
     let deadline = Instant::now() + SELF_CHECK_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return false;
-                }
-                let mut text = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_string(&mut text);
-                }
-                return Version::parse(text.trim()).map(|v| v == *expected).unwrap_or(false);
+            Ok(Some(status)) if status.success() => return probe_reported(child, expected),
+            Ok(Some(_)) => return false,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(25));
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
             Err(_) => return false,
         }
     }
+}
+
+/// Whether the finished probe printed exactly the expected version.
+fn probe_reported(child: &mut std::process::Child, expected: &Version) -> bool {
+    let Some(mut out) = child.stdout.take() else {
+        return false;
+    };
+    let mut text = String::new();
+    if out.read_to_string(&mut text).is_err() {
+        return false;
+    }
+    Version::parse(text.trim()) == Some(*expected)
 }
 
 /// Rail 8: refuse to replace a binary we cannot write next to.
@@ -1026,7 +1495,10 @@ pub fn ensure_replaceable(target: &Path) -> Result<()> {
             let _ = std::fs::remove_file(&probe);
             Ok(())
         }
-        Err(e) => Err(UpdateError::NotWritable(format!("{} is not writable: {e}", dir.display()))),
+        Err(e) => Err(UpdateError::NotWritable(format!(
+            "{} is not writable: {e}",
+            dir.display()
+        ))),
     }
 }
 
@@ -1039,6 +1511,11 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     field.parse::<u64>().ok().map(|kb| kb * 1024)
 }
 
+/// Rail 8a: refuses when the artifact plus its slack will not fit.
+///
+/// A missing `df` does not block the update; the copy itself fails cleanly if
+/// the disk is actually full, and blocking on an absent diagnostic tool would
+/// break minimal systems for no safety gain.
 fn check_space(target: &Path, needed: u64) -> Result<()> {
     let Some(free) = target.parent().and_then(free_space) else {
         // If `df` is unavailable we do not block the update; the copy itself
@@ -1046,7 +1523,11 @@ fn check_space(target: &Path, needed: u64) -> Result<()> {
         return Ok(());
     };
     if free < needed {
-        audit("stage", None, &format!("refused: needs {needed} bytes, {free} free"));
+        audit(
+            "stage",
+            None,
+            &format!("refused: needs {needed} bytes, {free} free"),
+        );
         return Err(UpdateError::NotEnoughSpace { needed, free });
     }
     Ok(())
@@ -1069,6 +1550,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 // ---- SHA-256 (FIPS 180-4), so the crate needs no hashing dependency -----------
 
+/// The SHA-256 round constants (FIPS 180-4 §4.2.2).
+///
+/// Inlined rather than pulled from a crate so the engine has no hashing
+/// dependency to audit alongside the binary it is meant to protect.
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -1081,20 +1566,29 @@ const K: [u32; 64] = [
 ];
 
 /// A streaming SHA-256, so artifacts are hashed without being held in memory.
+///
+/// `update` accepts arbitrary chunk boundaries; `finish` performs the padding
+/// and returns the digest, consuming the hasher.
 pub struct Sha256 {
+    /// Working state: eight 32-bit words, initialised to the FIPS IV.
     state: [u32; 8],
+    /// Partial block carried between `update` calls.
     buffer: [u8; 64],
+    /// Bytes currently held in `buffer` (0..=63).
     buffered: usize,
+    /// Total message length in bytes, excluding padding.
     length: u64,
 }
 
 impl Default for Sha256 {
+    /// Equivalent to [`Sha256::new`], for `Default`-based construction.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl Sha256 {
+    /// Creates a hasher initialised to the FIPS 180-4 initial state.
     pub fn new() -> Self {
         Self {
             state: [
@@ -1161,10 +1655,15 @@ impl Sha256 {
         }
     }
 
+    /// Mixes one 64-byte block into the state.
+    ///
+    /// The message schedule expansion and the 64 compression rounds are written
+    /// exactly as the specification numbers them, so the code can be checked
+    /// against the standard rather than re-derived.
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (slot, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -1229,6 +1728,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Builds a valid manifest for tests, with an all-`a` digest.
     fn manifest(version: &str, size: u64) -> Manifest {
         Manifest {
             version: version.to_owned(),
@@ -1240,6 +1740,7 @@ mod tests {
         }
     }
 
+    /// Known-answer test over the published FIPS 180-4 vectors.
     #[test]
     fn sha256_matches_the_nist_vectors() {
         assert_eq!(
@@ -1266,6 +1767,7 @@ mod tests {
         );
     }
 
+    /// Chunked input must hash exactly like one contiguous slice.
     #[test]
     fn sha256_streams_the_same_digest() {
         let mut hasher = Sha256::new();
@@ -1358,12 +1860,22 @@ mod tests {
       }
     ]"#;
 
+    /// Drafts, non-versions and asset-less releases are skipped when selecting.
     #[test]
     fn github_releases_select_the_newest_installable_one() {
-        let selected = select_release(RELEASES).unwrap().expect("a release is installable");
+        let selected = select_release(RELEASES)
+            .unwrap()
+            .expect("a release is installable");
         // v0.3.0 is a draft, a plain `nightly` tag is not a version, and the
         // asset-less release is skipped — so the pre-release v0.2.0 wins.
-        assert_eq!(selected.version, Version { major: 0, minor: 2, patch: 0 });
+        assert_eq!(
+            selected.version,
+            Version {
+                major: 0,
+                minor: 2,
+                patch: 0
+            }
+        );
         assert_eq!(selected.tag, "v0.2.0");
         assert_eq!(selected.asset, "winxp-linux-x86_64");
         assert_eq!(selected.url, "https://example.com/0.2.0");
@@ -1372,9 +1884,13 @@ mod tests {
         assert_eq!(selected.digest, Some("b".repeat(64)));
         assert!(selected.notes.contains("Second release."));
         assert!(selected.notes.contains("(pre-release)"));
-        assert_eq!(min_supported_from(&selected.notes).as_deref(), Some("0.1.0"));
+        assert_eq!(
+            min_supported_from(&selected.notes).as_deref(),
+            Some("0.1.0")
+        );
     }
 
+    /// A missing API digest falls back to the published `.sha256` sibling.
     #[test]
     fn a_release_without_a_digest_is_flagged_for_a_checksum_file() {
         let json = r#"[{
@@ -1388,35 +1904,61 @@ mod tests {
         }]"#;
         let selected = select_release(json).unwrap().unwrap();
         assert_eq!(selected.digest, None);
-        assert_eq!(selected.checksum_url.as_deref(), Some("https://example.com/a.sha256"));
+        assert_eq!(
+            selected.checksum_url.as_deref(),
+            Some("https://example.com/a.sha256")
+        );
     }
 
+    /// Empty and asset-less responses select nothing; junk JSON is an error.
     #[test]
     fn an_unparseable_or_assetless_release_list_selects_nothing() {
         assert_eq!(select_release("[]").unwrap(), None);
         let no_asset = r#"[{"tag_name": "v9.9.9", "body": "", "draft": false, "assets": []}]"#;
         assert_eq!(select_release(no_asset).unwrap(), None);
         // A release API response that is not JSON at all is an error, not a panic.
-        assert!(matches!(select_release("<html>rate limited</html>"), Err(UpdateError::Manifest(_))));
+        assert!(matches!(
+            select_release("<html>rate limited</html>"),
+            Err(UpdateError::Manifest(_))
+        ));
     }
 
+    /// Only `sha256:` schemes with 64 hex characters normalise successfully.
     #[test]
     fn digests_are_only_accepted_as_sha256() {
-        assert_eq!(digest_hex(&format!("sha256:{}", "a".repeat(64))), Some("a".repeat(64)));
+        assert_eq!(
+            digest_hex(&format!("sha256:{}", "a".repeat(64))),
+            Some("a".repeat(64))
+        );
         assert_eq!(digest_hex("sha512:abcd"), None);
         assert_eq!(digest_hex("sha256:short"), None);
         assert_eq!(digest_hex("nonsense"), None);
     }
 
+    /// Checksum files are accepted with or without a matching file name.
     #[test]
     fn published_checksum_files_are_parsed() {
         let hex = "d".repeat(64);
-        assert_eq!(parse_checksum(&format!("{hex}  winxp-linux-x86_64\n"), "winxp-linux-x86_64").as_deref(), Some(hex.as_str()));
-        assert_eq!(parse_checksum(&hex, "winxp-linux-x86_64").as_deref(), Some(hex.as_str()));
-        assert_eq!(parse_checksum(&format!("{hex}  some-other-file"), "winxp-linux-x86_64"), None);
+        assert_eq!(
+            parse_checksum(
+                &format!("{hex}  winxp-linux-x86_64\n"),
+                "winxp-linux-x86_64"
+            )
+            .as_deref(),
+            Some(hex.as_str())
+        );
+        assert_eq!(
+            parse_checksum(&hex, "winxp-linux-x86_64").as_deref(),
+            Some(hex.as_str())
+        );
+        assert_eq!(
+            parse_checksum(&format!("{hex}  some-other-file"), "winxp-linux-x86_64"),
+            None
+        );
         assert_eq!(parse_checksum("not a checksum", "winxp-linux-x86_64"), None);
     }
 
+    /// The API URL shape and the default source stay in sync with GitHub.
     #[test]
     fn the_releases_endpoint_matches_github() {
         assert_eq!(
@@ -1426,9 +1968,13 @@ mod tests {
         assert!(default_source().starts_with("github:"));
         assert_eq!(default_source(), format!("github:{GITHUB_REPO}"));
         // `github:` is a recognised source, and it is not a plain fetch.
-        assert!(matches!(classify("github:owner/repo"), Err(UpdateError::InsecureSource(_))));
+        assert!(matches!(
+            classify("github:owner/repo"),
+            Err(UpdateError::InsecureSource(_))
+        ));
     }
 
+    /// The displayed label must parse back to exactly the built version.
     #[test]
     fn the_display_version_matches_cargo() {
         // The version users see and the semver the updater compares with must
@@ -1439,14 +1985,25 @@ mod tests {
         assert!(shown.starts_with('v'));
         let mut manifest = manifest(&Version::current().to_string(), 1);
         manifest.version = shown;
-        assert!(matches!(evaluate(&manifest), Err(UpdateError::NotNewer { .. })));
+        assert!(matches!(
+            evaluate(&manifest),
+            Err(UpdateError::NotNewer { .. })
+        ));
     }
 
+    /// Published version labels follow the project's padded numbering.
     #[test]
     fn release_labels_follow_the_project_scheme() {
         // The numbering this project publishes: v0.01.0, v0.01.01, v0.01.02 …
         let label = |major, minor, patch| {
-            version_label(Version { major, minor, patch }, CHANNEL)
+            version_label(
+                Version {
+                    major,
+                    minor,
+                    patch,
+                },
+                CHANNEL,
+            )
         };
         assert_eq!(label(0, 1, 0), "v0.01.0 pre-alpha");
         assert_eq!(label(0, 1, 1), "v0.01.01 pre-alpha");
@@ -1456,16 +2013,32 @@ mod tests {
         assert_eq!(label(1, 0, 0), "v1.00.0 pre-alpha");
         // Every label parses back to the version it came from.
         for (major, minor, patch) in [(0, 1, 0), (0, 1, 1), (0, 1, 10), (0, 2, 0), (1, 0, 0)] {
-            let version = Version { major, minor, patch };
+            let version = Version {
+                major,
+                minor,
+                patch,
+            };
             assert_eq!(Version::parse(&label(major, minor, patch)), Some(version));
         }
         // And the tag package.sh derives (the label's first word) parses too.
         for (major, minor, patch) in [(0, 1, 0), (0, 1, 1), (0, 1, 10)] {
-            let tag = label(major, minor, patch).split_whitespace().next().unwrap().to_owned();
-            assert_eq!(Version::parse(&tag), Some(Version { major, minor, patch }));
+            let tag = label(major, minor, patch)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                Version::parse(&tag),
+                Some(Version {
+                    major,
+                    minor,
+                    patch
+                })
+            );
         }
     }
 
+    /// Release tags order strictly, and padding never changes a version.
     #[test]
     fn the_release_numbering_leaves_room_between_releases() {
         // The scheme: v0.01.0, v0.01.01 … v0.01.10, v0.02.0. Every one of those
@@ -1484,66 +2057,139 @@ mod tests {
             .iter()
             .map(|(tag, major, minor, patch)| {
                 let version = Version::parse(tag).unwrap_or_else(|| panic!("{tag} parses"));
-                assert_eq!(version, Version { major: *major, minor: *minor, patch: *patch }, "{tag}");
+                assert_eq!(
+                    version,
+                    Version {
+                        major: *major,
+                        minor: *minor,
+                        patch: *patch
+                    },
+                    "{tag}"
+                );
                 version
             })
             .collect();
         // Strictly increasing, so no release can ever sort before its predecessor.
         for pair in versions.windows(2) {
-            assert!(pair[1].is_newer_than(&pair[0]), "{} must follow {}", pair[1], pair[0]);
+            assert!(
+                pair[1].is_newer_than(&pair[0]),
+                "{} must follow {}",
+                pair[1],
+                pair[0]
+            );
         }
         // …and a patch bump never outranks a minor bump.
         assert!(Version::parse("v0.02.0").unwrap() > Version::parse("v0.01.99").unwrap());
         // The same version written without the padding is the same version, so a
         // hand-written `v0.1.0` tag cannot sneak past the no-downgrade rule.
         assert_eq!(Version::parse("v0.1.0"), Version::parse("v0.01.0"));
-        assert!(!Version::parse("v0.1.0").unwrap().is_newer_than(&Version::parse("v0.01.0").unwrap()));
+        assert!(!Version::parse("v0.1.0")
+            .unwrap()
+            .is_newer_than(&Version::parse("v0.01.0").unwrap()));
     }
 
+    /// Version parsing tolerates `v` prefixes and suffixes, and orders by triple.
     #[test]
     fn versions_parse_compare_and_order() {
-        assert_eq!(Version::parse("1.2.3"), Some(Version { major: 1, minor: 2, patch: 3 }));
-        assert_eq!(Version::parse("v0.2"), Some(Version { major: 0, minor: 2, patch: 0 }));
-        assert_eq!(Version::parse("2.0.0-rc1"), Some(Version { major: 2, minor: 0, patch: 0 }));
+        assert_eq!(
+            Version::parse("1.2.3"),
+            Some(Version {
+                major: 1,
+                minor: 2,
+                patch: 3
+            })
+        );
+        assert_eq!(
+            Version::parse("v0.2"),
+            Some(Version {
+                major: 0,
+                minor: 2,
+                patch: 0
+            })
+        );
+        assert_eq!(
+            Version::parse("2.0.0-rc1"),
+            Some(Version {
+                major: 2,
+                minor: 0,
+                patch: 0
+            })
+        );
         assert_eq!(Version::parse("not a version"), None);
         assert!(Version::parse("0.2.0").unwrap() > Version::parse("0.1.9").unwrap());
         assert!(Version::parse("1.0.0").unwrap() > Version::parse("0.99.99").unwrap());
-        assert!(!Version::parse("0.1.0").unwrap().is_newer_than(&Version::current()));
+        assert!(!Version::parse("0.1.0")
+            .unwrap()
+            .is_newer_than(&Version::current()));
     }
 
+    /// Rail 2: plaintext and unknown schemes are refused; HTTPS and files pass.
     #[test]
     fn only_https_and_file_sources_are_allowed() {
-        assert_eq!(classify("https://example.com/m.json"), Ok(Source::Https("https://example.com/m.json".to_owned())));
-        assert_eq!(classify("file:///tmp/m.json"), Ok(Source::File(PathBuf::from("/tmp/m.json"))));
-        assert_eq!(classify("/tmp/m.json"), Ok(Source::File(PathBuf::from("/tmp/m.json"))));
-        assert!(matches!(classify("http://example.com/m.json"), Err(UpdateError::InsecureSource(_))));
-        assert!(matches!(classify("ftp://example.com/m.json"), Err(UpdateError::InsecureSource(_))));
-        assert!(matches!(classify("https://"), Err(UpdateError::InsecureSource(_))));
+        assert_eq!(
+            classify("https://example.com/m.json"),
+            Ok(Source::Https("https://example.com/m.json".to_owned()))
+        );
+        assert_eq!(
+            classify("file:///tmp/m.json"),
+            Ok(Source::File(PathBuf::from("/tmp/m.json")))
+        );
+        assert_eq!(
+            classify("/tmp/m.json"),
+            Ok(Source::File(PathBuf::from("/tmp/m.json")))
+        );
+        assert!(matches!(
+            classify("http://example.com/m.json"),
+            Err(UpdateError::InsecureSource(_))
+        ));
+        assert!(matches!(
+            classify("ftp://example.com/m.json"),
+            Err(UpdateError::InsecureSource(_))
+        ));
+        assert!(matches!(
+            classify("https://"),
+            Err(UpdateError::InsecureSource(_))
+        ));
     }
 
+    /// Malformed versions, sizes, digests and URLs are all rejected.
     #[test]
     fn manifests_are_validated() {
         assert!(manifest("0.2.0", 10).validate().is_ok());
-        assert!(matches!(manifest("nope", 10).validate(), Err(UpdateError::Manifest(_))));
-        assert!(matches!(manifest("0.2.0", 0).validate(), Err(UpdateError::Manifest(_))));
+        assert!(matches!(
+            manifest("nope", 10).validate(),
+            Err(UpdateError::Manifest(_))
+        ));
+        assert!(matches!(
+            manifest("0.2.0", 0).validate(),
+            Err(UpdateError::Manifest(_))
+        ));
         let mut bad = manifest("0.2.0", 10);
         bad.sha256 = "xyz".to_owned();
         assert!(matches!(bad.validate(), Err(UpdateError::Manifest(_))));
         let mut insecure = manifest("0.2.0", 10);
         insecure.url = "http://example.com/winxp".to_owned();
-        assert!(matches!(insecure.validate(), Err(UpdateError::InsecureSource(_))));
+        assert!(matches!(
+            insecure.validate(),
+            Err(UpdateError::InsecureSource(_))
+        ));
     }
 
+    /// Rail 1: an equal or older candidate can never install.
     #[test]
     fn equal_and_older_versions_are_refused() {
         let installed = Version::current();
         for candidate in [installed.to_string(), "0.0.1".to_owned()] {
             let candidate = Version::parse(&candidate).unwrap();
-            assert!(!candidate.is_newer_than(&installed), "{candidate} must not install over {installed}");
+            assert!(
+                !candidate.is_newer_than(&installed),
+                "{candidate} must not install over {installed}"
+            );
         }
         assert!(Version::parse("99.0.0").unwrap().is_newer_than(&installed));
     }
 
+    /// Rail 3: length, digest and shape are each checked independently.
     #[test]
     fn artifact_verification_catches_size_and_digest_mismatches() {
         let dir = std::env::temp_dir().join("winxp-update-test-verify");
@@ -1557,22 +2203,32 @@ mod tests {
         assert!(verify_artifact(&artifact, &good).is_ok());
 
         let wrong_size = manifest("9.9.9", 12);
-        assert!(matches!(verify_artifact(&artifact, &wrong_size), Err(UpdateError::Integrity(_))));
+        assert!(matches!(
+            verify_artifact(&artifact, &wrong_size),
+            Err(UpdateError::Integrity(_))
+        ));
 
         let mut wrong_digest = manifest("9.9.9", script.len() as u64);
         wrong_digest.sha256 = sha256(b"something else");
-        assert!(matches!(verify_artifact(&artifact, &wrong_digest), Err(UpdateError::Integrity(_))));
+        assert!(matches!(
+            verify_artifact(&artifact, &wrong_digest),
+            Err(UpdateError::Integrity(_))
+        ));
 
         // A matching digest is not enough: an HTML error page is not a build.
         let page = b"<!DOCTYPE html><h1>404 Not Found</h1>".to_vec();
         std::fs::write(&artifact, &page).unwrap();
         let mut html = manifest("9.9.9", page.len() as u64);
         html.sha256 = sha256(&page);
-        assert!(matches!(verify_artifact(&artifact, &html), Err(UpdateError::Integrity(_))));
+        assert!(matches!(
+            verify_artifact(&artifact, &html),
+            Err(UpdateError::Integrity(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AppImage detection needs the ELF header *and* the magic at offset 8.
     #[test]
     fn only_real_appimages_are_recognised() {
         let dir = std::env::temp_dir().join("winxp-update-test-appimage");
@@ -1596,11 +2252,15 @@ mod tests {
         std::fs::write(&script, b"#!/bin/sh\n").unwrap();
         assert!(looks_executable(&script).unwrap());
         assert!(!is_appimage(&script));
-        assert!(!looks_executable(&dir).unwrap_or(false), "a directory is not an executable");
+        assert!(
+            !looks_executable(&dir).unwrap_or(false),
+            "a directory is not an executable"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Inside an AppImage the file to replace is `$APPIMAGE`, not the mount.
     #[test]
     fn the_appimage_environment_variable_wins_over_current_exe() {
         // Inside an AppImage the goal is to replace the .AppImage itself.
@@ -1611,6 +2271,7 @@ mod tests {
         assert_ne!(current_exe().unwrap(), image);
     }
 
+    /// Rail 7: one pending marker at a time, and clearing it re-enables staging.
     #[test]
     fn a_staged_update_blocks_a_second_one_and_can_be_cleared() {
         // Isolate the whole update tree for this test.
@@ -1639,7 +2300,10 @@ mod tests {
 
         let mut second = manifest("9.9.10", 1);
         second.url = "file:///tmp/whatever".to_owned();
-        assert!(matches!(stage(&second), Err(UpdateError::AlreadyPending(_))));
+        assert!(matches!(
+            stage(&second),
+            Err(UpdateError::AlreadyPending(_))
+        ));
 
         clear_pending();
         assert!(pending().is_none());

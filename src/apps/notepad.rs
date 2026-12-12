@@ -1,19 +1,28 @@
 //! Notepad — faithful port of `apps/Notepad`.
+//!
+//! The module owns the edited buffer, the Word Wrap flag, and the menu bar. The
+//! editor is a single text area: file dialogs, find/replace and printing remain
+//! disabled entries in the menus rather than half-working stubs.
 
 use egui::{Color32, FontId, Rect, Ui, Vec2};
 
 use crate::apps::{place, AppCtx, XpApp};
-use crate::menu::{self, DropdownMenu, DropdownState, MenuItem};
-use crate::theme;
+use crate::ui::menu::{self, DropdownMenu, DropdownState, MenuItem};
+use crate::ui::theme;
 
 pub struct Notepad {
+    /// The document being edited; the only persisted state Notepad has.
     text: String,
+    /// Whether long lines wrap to the window or scroll horizontally.
     word_wrap: bool,
+    /// Which menu, if any, is open this frame.
     dropdown: DropdownState,
+    /// The menu-bar contents, built once at construction.
     menus: Vec<DropdownMenu>,
 }
 
 impl Default for Notepad {
+    /// Opens an empty document with word wrap off, as XP does.
     fn default() -> Self {
         Self {
             text: String::new(),
@@ -25,6 +34,7 @@ impl Default for Notepad {
 }
 
 impl XpApp for Notepad {
+    /// Draws the menu bar and the editing surface beneath it.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         let area = ctx.content_rect;
         // Background: linear-gradient(to right, #edede5 0%, #ede8cd 100%)
@@ -60,10 +70,7 @@ impl XpApp for Notepad {
         }
 
         // Text area fills the remainder.
-        let text_rect = Rect::from_min_max(
-            egui::pos2(area.left(), toolbar.bottom()),
-            area.max,
-        );
+        let text_rect = Rect::from_min_max(egui::pos2(area.left(), toolbar.bottom()), area.max);
         ui.painter().rect_filled(text_rect, 0.0, Color32::WHITE);
         ui.painter().rect_stroke(
             text_rect,
@@ -73,7 +80,11 @@ impl XpApp for Notepad {
         );
 
         let inner = text_rect.shrink(3.0);
-        let width = if self.word_wrap { inner.width() } else { 4000.0 };
+        let width = if self.word_wrap {
+            inner.width()
+        } else {
+            4000.0
+        };
         let buffer = &mut self.text;
         place(ui, inner, |ui| {
             let edit = egui::TextEdit::multiline(buffer)
@@ -86,6 +97,10 @@ impl XpApp for Notepad {
     }
 }
 
+/// Builds the five classic menus, with the unimplemented commands disabled.
+///
+/// Collapsing every entry through one `item` closure keeps a disabled command
+/// from accidentally shipping enabled: the flag is always passed explicitly.
 fn menus() -> Vec<DropdownMenu> {
     let item = |text: &str, disabled: bool| MenuItem::Item {
         icon: "",

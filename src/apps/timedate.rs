@@ -17,7 +17,7 @@
 //!   `time-a.nist.gov`) and **Update Now**. Nothing is contacted: the port says
 //!   so in the status line instead of pretending to have synchronized.
 //!
-//! Colours and metrics come from [`crate::theme`] and the controls are the same
+//! Colours and metrics come from [`crate::ui::theme`] and the controls are the same
 //! painted XP widgets the other applets use (see `src/apps/displayprops.rs`).
 //! The dialog holds its choices in [`TimeDate`]; **Apply** stays disabled until a
 //! control differs from the last applied state.
@@ -26,8 +26,8 @@ use chrono::{Datelike, NaiveDate, Timelike};
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::apps::{AppCtx, XpApp};
-use crate::fonts;
-use crate::theme;
+use crate::ui::fonts;
+use crate::ui::theme;
 
 /// `wm.setCaption(t, "Date and Time Properties")`.
 pub const WINDOW_TITLE: &str = "Date and Time Properties";
@@ -35,6 +35,7 @@ pub const WINDOW_TITLE: &str = "Date and Time Properties";
 pub const WINDOW_ICON: &str = "windowsIcons/747(16x16).png";
 /// The XP applet's size.
 pub const WINDOW_WIDTH: f32 = 400.0;
+/// Height that fits the tallest tab (Date & Time) plus the footer.
 pub const WINDOW_HEIGHT: f32 = 462.0;
 
 /// Tab-strip height, dialog padding and the footer's height.
@@ -42,14 +43,19 @@ const TAB_H: f32 = 24.0;
 const PAD: f32 = 8.0;
 const FOOTER_H: f32 = 42.0;
 
-/// The three tabs, in XP's order.
+/// Which page of the dialog is showing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    /// The analogue clock and the month calendar.
     DateTime,
+    /// Time-zone selection and the daylight-saving switch.
     TimeZone,
+    /// Internet time server selection and **Update Now**.
     InternetTime,
 }
 
+/// The tab captions in strip order; the index doubles as the interaction id, so
+/// the order is part of the dialog's on-screen contract.
 const TABS: [(&str, Tab); 3] = [
     ("Date & Time", Tab::DateTime),
     ("Time Zone", Tab::TimeZone),
@@ -65,7 +71,10 @@ const ZONES: [(&str, i32); 12] = [
     ("(GMT-05:00) Eastern Time (US & Canada)", -300),
     ("(GMT-03:00) Brasilia", -180),
     ("(GMT+00:00) Dublin, Edinburgh, Lisbon, London", 0),
-    ("(GMT+01:00) Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna", 60),
+    (
+        "(GMT+01:00) Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna",
+        60,
+    ),
     ("(GMT+02:00) Athens, Bucharest, Istanbul", 120),
     ("(GMT+05:30) Chennai, Kolkata, Mumbai, New Delhi", 330),
     ("(GMT+08:00) Beijing, Chongqing, Hong Kong, Urumqi", 480),
@@ -78,6 +87,7 @@ const SERVERS: [&str; 3] = ["time.windows.com", "time.nist.gov", "time-a.nist.go
 
 /// The applet's state.
 pub struct TimeDate {
+    /// The active tab.
     tab: Tab,
     /// Selected time-zone index.
     zone: usize,
@@ -96,6 +106,7 @@ pub struct TimeDate {
 }
 
 impl Default for TimeDate {
+    /// Starts on Date & Time, with the XP default zone and daylight saving on.
     fn default() -> Self {
         Self {
             tab: Tab::DateTime,
@@ -113,16 +124,24 @@ impl Default for TimeDate {
 }
 
 impl TimeDate {
+    /// Reports whether any control differs from the last applied state.
+    ///
+    /// **Apply** is enabled only while this is true, so re-applying identical
+    /// settings never rewrites the store.
     fn dirty(&self) -> bool {
-        self.zone != self.applied_zone || self.dst != self.applied_dst || self.sync != self.applied_sync
+        self.zone != self.applied_zone
+            || self.dst != self.applied_dst
+            || self.sync != self.applied_sync
     }
 }
 
 impl XpApp for TimeDate {
+    /// Requests the applet's intrinsic dialog size.
     fn natural_size(&self) -> Option<Vec2> {
         Some(Vec2::new(WINDOW_WIDTH, WINDOW_HEIGHT))
     }
 
+    /// Draws the dialog: face, tab panel, the active tab, then the footer.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         let area = ctx.content_rect;
         let p = ui.painter().clone();
@@ -168,59 +187,31 @@ impl TimeDate {
             Vec2::new(area.width() - 2.0 * PAD, TAB_H),
         );
         ui.painter().line_segment(
-            [Pos2::new(strip.left(), baseline), Pos2::new(strip.right(), baseline)],
+            [
+                Pos2::new(strip.left(), baseline),
+                Pos2::new(strip.right(), baseline),
+            ],
             Stroke::new(1.0, theme::rgb(0x919b9c)),
         );
 
         let mut x = area.left() + PAD;
         for (index, (label, tab)) in TABS.iter().enumerate() {
-            let w = measure(ui, label, &font) + 22.0;
+            let width = measure(ui, label, &font) + 22.0;
             let selected = *tab == self.tab;
-            let rect = if selected {
-                Rect::from_min_size(Pos2::new(x, area.top()), Vec2::new(w, TAB_H))
-            } else {
-                Rect::from_min_size(Pos2::new(x, area.top() + 2.0), Vec2::new(w, TAB_H - 2.0))
-            };
-            let resp = ui.interact(rect, Id::new(("td-tab", index)), Sense::click());
-            if resp.clicked() {
+            let rect = tab_rect(x, area.top(), width, selected);
+            let response = ui.interact(rect, Id::new(("td-tab", index)), Sense::click());
+            if response.clicked() {
                 self.tab = *tab;
             }
-
-            if selected {
-                ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
-            } else {
-                theme::vgrad(
-                    ui.painter(),
-                    rect,
-                    if resp.hovered() { Color32::WHITE } else { theme::rgb(0xECECE0) },
-                    if resp.hovered() { theme::rgb(0xF3F2EC) } else { theme::rgb(0xD6D5CB) },
-                );
-            }
-            ui.painter().rect_stroke(
+            paint_tab(
+                ui.painter(),
                 rect,
-                0.0,
-                Stroke::new(1.0, theme::rgb(0x919b9c)),
-                StrokeKind::Inside,
+                label,
+                selected,
+                response.hovered(),
+                baseline,
             );
-            if selected {
-                // Erase the panel border under the active tab.
-                ui.painter().rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(rect.left() + 1.0, baseline - 1.5),
-                        Pos2::new(rect.right() - 1.0, baseline + 1.0),
-                    ),
-                    0.0,
-                    Color32::WHITE,
-                );
-            }
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                *label,
-                font.clone(),
-                Color32::BLACK,
-            );
-            x += w + 2.0;
+            x += width + 2.0;
         }
     }
 
@@ -233,10 +224,7 @@ impl TimeDate {
         draw_clock(p, face, now);
 
         // The date line and the month calendar on the right.
-        let right = Rect::from_min_max(
-            Pos2::new(face.right() + 12.0, inner.top()),
-            inner.max,
-        );
+        let right = Rect::from_min_max(Pos2::new(face.right() + 12.0, inner.top()), inner.max);
         p.text(
             Pos2::new(right.left(), right.top() + 2.0),
             Align2::LEFT_TOP,
@@ -250,10 +238,14 @@ impl TimeDate {
             FontId::proportional(11.0),
             Color32::BLACK,
         );
-        draw_calendar(p, Rect::from_min_size(
-            Pos2::new(right.left(), right.top() + 26.0),
-            Vec2::new(right.width(), right.height() - 26.0),
-        ), now);
+        draw_calendar(
+            p,
+            Rect::from_min_size(
+                Pos2::new(right.left(), right.top() + 26.0),
+                Vec2::new(right.width(), right.height() - 26.0),
+            ),
+            now,
+        );
 
         // `time.windows.com`-era XP shows the live time under the face.
         p.text(
@@ -289,7 +281,13 @@ impl TimeDate {
         p.text(
             Pos2::new(inner.left(), inner.top() + 18.0),
             Align2::LEFT_TOP,
-            format!("{}, {} {}, {}", shifted.format("%A"), shifted.format("%B"), shifted.day(), shifted.year()),
+            format!(
+                "{}, {} {}, {}",
+                shifted.format("%A"),
+                shifted.format("%B"),
+                shifted.day(),
+                shifted.year()
+            ),
             FontId::proportional(11.0),
             Color32::BLACK,
         );
@@ -428,6 +426,66 @@ impl TimeDate {
     }
 }
 
+/// The rectangle one tab occupies.
+///
+/// The active tab is drawn two points taller so it meets the panel border and
+/// reads as connected to the page below it, as XP's own tab strips do.
+fn tab_rect(x: f32, top: f32, width: f32, selected: bool) -> Rect {
+    if selected {
+        Rect::from_min_size(Pos2::new(x, top), Vec2::new(width, TAB_H))
+    } else {
+        Rect::from_min_size(Pos2::new(x, top + 2.0), Vec2::new(width, TAB_H - 2.0))
+    }
+}
+
+/// Paints one tab: face, border, the erasure over the panel edge, and caption.
+///
+/// Exists as a free function so the strip loop stays shallow; the hover pair is
+/// resolved here rather than inside the `vgrad` arguments.
+fn paint_tab(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    selected: bool,
+    hovered: bool,
+    baseline: f32,
+) {
+    if selected {
+        painter.rect_filled(rect, 0.0, Color32::WHITE);
+    } else {
+        let (top, bottom) = if hovered {
+            (Color32::WHITE, theme::rgb(0xF3F2EC))
+        } else {
+            (theme::rgb(0xECECE0), theme::rgb(0xD6D5CB))
+        };
+        theme::vgrad(painter, rect, top, bottom);
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, theme::rgb(0x919b9c)),
+        StrokeKind::Inside,
+    );
+    if selected {
+        // Erase the panel border under the active tab.
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left() + 1.0, baseline - 1.5),
+                Pos2::new(rect.right() - 1.0, baseline + 1.0),
+            ),
+            0.0,
+            Color32::WHITE,
+        );
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        Color32::BLACK,
+    );
+}
+
 // ---- clock + calendar --------------------------------------------------------
 
 /// The analogue clock: a beveled face, 60 ticks, the twelve hour numerals and
@@ -458,7 +516,11 @@ fn draw_clock(p: &egui::Painter, rect: Rect, now: chrono::DateTime<chrono::Local
             [from, to],
             Stroke::new(
                 if major { 1.4 } else { 0.8 },
-                if major { theme::rgb(0x303030) } else { theme::rgb(0x909090) },
+                if major {
+                    theme::rgb(0x303030)
+                } else {
+                    theme::rgb(0x909090)
+                },
             ),
         );
     }
@@ -480,7 +542,10 @@ fn draw_clock(p: &egui::Painter, rect: Rect, now: chrono::DateTime<chrono::Local
     let hand = |angle: f32, length: f32, width: f32, color: Color32| {
         let (sin, cos) = angle.sin_cos();
         p.line_segment(
-            [center, Pos2::new(center.x + sin * length, center.y - cos * length)],
+            [
+                center,
+                Pos2::new(center.x + sin * length, center.y - cos * length),
+            ],
             Stroke::new(width, color),
         );
     };
@@ -530,7 +595,10 @@ fn draw_calendar(p: &egui::Painter, rect: Rect, now: chrono::DateTime<chrono::Lo
         let row = (slot / 7) as f32;
         last_row = row;
         let cell = Rect::from_min_size(
-            Pos2::new(rect.left() + column * cell_w, rect.top() + 18.0 + row * cell_h),
+            Pos2::new(
+                rect.left() + column * cell_w,
+                rect.top() + 18.0 + row * cell_h,
+            ),
             Vec2::new(cell_w, cell_h),
         );
         let today = day == now.day();
@@ -542,15 +610,29 @@ fn draw_calendar(p: &egui::Painter, rect: Rect, now: chrono::DateTime<chrono::Lo
             Pos2::new(cell.center().x, cell.center().y),
             Align2::CENTER_CENTER,
             day.to_string(),
-            if today { fonts::bold(10.0) } else { FontId::proportional(10.0) },
-            if today { Color32::WHITE } else { Color32::BLACK },
+            if today {
+                fonts::bold(10.0)
+            } else {
+                FontId::proportional(10.0)
+            },
+            if today {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            },
         );
     }
     // The calendar's trailing rule, as in the applet.
     p.line_segment(
         [
-            Pos2::new(rect.left(), rect.top() + 18.0 + (last_row + 1.0) * cell_h + 4.0),
-            Pos2::new(rect.right(), rect.top() + 18.0 + (last_row + 1.0) * cell_h + 4.0),
+            Pos2::new(
+                rect.left(),
+                rect.top() + 18.0 + (last_row + 1.0) * cell_h + 4.0,
+            ),
+            Pos2::new(
+                rect.right(),
+                rect.top() + 18.0 + (last_row + 1.0) * cell_h + 4.0,
+            ),
         ],
         Stroke::new(1.0, theme::rgb(0xc0c0c0)),
     );
@@ -575,18 +657,41 @@ fn measure(ui: &Ui, text: &str, font: &FontId) -> f32 {
 
 /// A classic XP push button.
 fn winbutton(ui: &mut Ui, id: &str, rect: Rect, label: &str, enabled: bool) -> bool {
-    let resp = ui.interact(rect, Id::new(id), if enabled { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(
+        rect,
+        Id::new(id),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let hovered = enabled && resp.hovered();
     theme::vgrad(
         ui.painter(),
         rect,
-        if hovered { theme::rgb(0xfdf5e8) } else { theme::rgb(0xf7f7f4) },
-        if hovered { theme::rgb(0xf6cf9c) } else { theme::rgb(0xdedfd7) },
+        if hovered {
+            theme::rgb(0xfdf5e8)
+        } else {
+            theme::rgb(0xf7f7f4)
+        },
+        if hovered {
+            theme::rgb(0xf6cf9c)
+        } else {
+            theme::rgb(0xdedfd7)
+        },
     );
     ui.painter().rect_stroke(
         rect,
         3.0,
-        Stroke::new(1.0, if enabled { theme::rgb(0x003c74) } else { theme::rgb(0x9a9a90) }),
+        Stroke::new(
+            1.0,
+            if enabled {
+                theme::rgb(0x003c74)
+            } else {
+                theme::rgb(0x9a9a90)
+            },
+        ),
         StrokeKind::Inside,
     );
     let color = if !enabled {
@@ -596,7 +701,13 @@ fn winbutton(ui: &mut Ui, id: &str, rect: Rect, label: &str, enabled: bool) -> b
     } else {
         Color32::BLACK
     };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, fonts::bold(11.0), color);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        fonts::bold(11.0),
+        color,
+    );
     enabled && resp.clicked()
 }
 
@@ -605,7 +716,12 @@ fn winbutton(ui: &mut Ui, id: &str, rect: Rect, label: &str, enabled: bool) -> b
 fn combobox(ui: &mut Ui, id: &str, rect: Rect, text: &str) -> bool {
     let resp = ui.interact(rect, Id::new(id), Sense::click());
     ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, theme::rgb(0x7f9db9)), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, theme::rgb(0x7f9db9)),
+        StrokeKind::Inside,
+    );
     ui.painter().text(
         Pos2::new(rect.left() + 4.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -617,8 +733,18 @@ fn combobox(ui: &mut Ui, id: &str, rect: Rect, text: &str) -> bool {
         Pos2::new(rect.right() - 16.0, rect.top() + 1.0),
         Vec2::new(15.0, rect.height() - 2.0),
     );
-    theme::vgrad(ui.painter(), arrow, theme::rgb(0xfdfcfb), theme::rgb(0xdedfd7));
-    ui.painter().rect_stroke(arrow, 0.0, Stroke::new(1.0, theme::rgb(0x8eaac0)), StrokeKind::Inside);
+    theme::vgrad(
+        ui.painter(),
+        arrow,
+        theme::rgb(0xfdfcfb),
+        theme::rgb(0xdedfd7),
+    );
+    ui.painter().rect_stroke(
+        arrow,
+        0.0,
+        Stroke::new(1.0, theme::rgb(0x8eaac0)),
+        StrokeKind::Inside,
+    );
     let c = arrow.center();
     ui.painter().add(egui::Shape::convex_polygon(
         vec![
@@ -644,7 +770,10 @@ fn checkbox(ui: &mut Ui, id: &str, rect: Rect, label: &str, value: &mut bool) ->
         Color32::BLACK,
     );
     let box_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + measure(ui, label, &font) + 6.0, rect.center().y - 7.0),
+        Pos2::new(
+            rect.left() + measure(ui, label, &font) + 6.0,
+            rect.center().y - 7.0,
+        ),
         Vec2::splat(13.0),
     );
     ui.painter().rect_filled(box_rect, 0.0, Color32::WHITE);
@@ -684,7 +813,11 @@ fn wrapped(p: &egui::Painter, inner: Rect, y: f32, text: &str) {
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
-        let candidate = if current.is_empty() { word.to_owned() } else { format!("{current} {word}") };
+        let candidate = if current.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{current} {word}")
+        };
         let width = p
             .layout_no_wrap(candidate.clone(), font.clone(), Color32::BLACK)
             .size()

@@ -28,23 +28,46 @@
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 
-use crate::assets::Assets;
-use crate::theme;
+use crate::ui::assets::Assets;
+use crate::ui::theme;
 
 /// `.xp-loader` is `150px` content width plus `2px` border + `1px` padding a side.
 const LOADER_W: f32 = 156.0;
+
 /// `20px` content height plus `2px` border + `2px` padding top and bottom.
 const LOADER_H: f32 = 28.0;
-/// `margin-top: 150px`.
+
+/// `margin-top: 150px` — the gap between logo and loader.
 const LOGO_GAP: f32 = 150.0;
+
 /// Logo `<img width="400px">`.
 const LOGO_W: f32 = 400.0;
+
+/// Height assumed for the logo when its bitmap cannot be measured.
+const LOGO_FALLBACK_H: f32 = 110.0;
+
 /// MS logo `<img width="120px">` and the `left-8/bottom-8` insets (`8 * 4px`).
 const MS_LOGO_W: f32 = 120.0;
+
+/// Height assumed for the MS logo when its bitmap cannot be measured.
+const MS_LOGO_FALLBACK_H: f32 = 25.0;
+
+/// `bottom-8` / `left-8`: the 32 px inset for both corner items.
 const INSET: f32 = 32.0;
+
 /// Each `.xp-loader div`: `width:9px; margin-right:2px`.
 const BLOCK_W: f32 = 9.0;
+
+/// Horizontal distance between block origins (`width` plus `margin-right`).
 const BLOCK_STEP: f32 = 11.0;
+
+/// How long one full left-to-right sweep of the loader takes, in seconds.
+const LOADER_PERIOD: f32 = 2.0;
+
+/// The loader's travel, from `translate(-30px)` to `translate(150px)`.
+const LOADER_TRAVEL: f32 = 180.0;
+
+/// The loader block's vertical gradient, top to bottom.
 const BLOCK_BG: [(f32, Color32); 6] = [
     (0.00, Color32::from_rgb(0x28, 0x38, 0xc7)),
     (0.17, Color32::from_rgb(0x59, 0x79, 0xef)),
@@ -54,75 +77,146 @@ const BLOCK_BG: [(f32, Color32); 6] = [
     (1.00, Color32::from_rgb(0x28, 0x38, 0xc7)),
 ];
 
+/// The loader's rounded frame colour.
+const LOADER_BORDER: Color32 = Color32::from_rgb(0xb2, 0xb2, 0xb2);
+
 /// Renders the starting screen; `elapsed` is seconds since the stage began.
+///
+/// The whole composition fades in over 0.6 s and the loader runs on its own
+/// 2 s loop, so `elapsed` drives both the fade and the animation.
 pub fn render(ui: &mut Ui, assets: &mut Assets, screen: Rect, elapsed: f32) {
     ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
-    let opacity = (elapsed / 0.6).clamp(0.0, 1.0);
-    let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (opacity * 255.0) as u8);
 
-    // The logo + loader are one centred block (`top-50% / left-50% -translate`).
-    let (lw, lh) = assets
-        .size(ui.ctx(), "boot/xp_loading_logo.jpg")
-        .map(|s| (s.x, s.y))
-        .unwrap_or((LOGO_W, 110.0));
-    let logo_h = if lw > 0.0 { LOGO_W * lh / lw } else { 110.0 };
-    let group_h = logo_h + LOGO_GAP + LOADER_H;
-    let group_top = screen.center().y - group_h / 2.0;
+    let tint = fade_tint(elapsed);
+    let logo = logo_rect(ui, assets, screen);
+    let loader = loader_rect(screen, logo);
 
-    let logo = Rect::from_min_size(
-        Pos2::new(screen.center().x - LOGO_W / 2.0, group_top),
-        Vec2::new(LOGO_W, logo_h),
-    );
     assets.image_tinted(ui.painter(), "boot/xp_loading_logo.jpg", logo, tint);
+    draw_loader_frame(ui, loader);
+    draw_loader_blocks(ui, loader, elapsed);
+    draw_copyright(ui, screen, tint);
+    draw_ms_logo(ui, assets, screen, tint);
+}
 
-    let loader = Rect::from_min_size(
+/// The white overlay used both for the fade-in and for the dimmed footer art.
+///
+/// Keeping one function means the logo, copyright, and MS mark can never fade
+/// at different rates.
+fn fade_tint(elapsed: f32) -> Color32 {
+    let opacity = (elapsed / 0.6).clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(255, 255, 255, (opacity * 255.0) as u8)
+}
+
+/// Measures an embedded bitmap, falling back to a nominal size when absent.
+///
+/// The starting screen must still lay out sensibly if an asset failed to
+/// install, so a missing bitmap degrades to the CSS-declared dimensions.
+fn image_size(assets: &mut Assets, ui: &Ui, key: &str, fallback: Vec2) -> Vec2 {
+    assets.size(ui.ctx(), key).unwrap_or(fallback)
+}
+
+/// Scales `height` to `width` while preserving the bitmap's aspect ratio.
+///
+/// A zero-width bitmap (a failed decode) cannot supply a ratio, so the fallback
+/// height keeps the layout intact.
+fn scaled_height(size: Vec2, width: f32, fallback: f32) -> f32 {
+    if size.x > 0.0 {
+        width * size.y / size.x
+    } else {
+        fallback
+    }
+}
+
+/// The logo and loader are one centred block, so the logo alone cannot be
+/// positioned without knowing the loader's height.
+///
+/// Returns the logo's rectangle; the loader is derived from its bottom edge.
+fn logo_rect(ui: &Ui, assets: &mut Assets, screen: Rect) -> Rect {
+    let size = image_size(
+        assets,
+        ui,
+        "boot/xp_loading_logo.jpg",
+        Vec2::new(LOGO_W, LOGO_FALLBACK_H),
+    );
+    let height = scaled_height(size, LOGO_W, LOGO_FALLBACK_H);
+    let group_height = height + LOGO_GAP + LOADER_H;
+    let top = screen.center().y - group_height / 2.0;
+
+    Rect::from_min_size(
+        Pos2::new(screen.center().x - LOGO_W / 2.0, top),
+        Vec2::new(LOGO_W, height),
+    )
+}
+
+/// The loader frame sits `LOGO_GAP` below the logo and centred horizontally.
+fn loader_rect(screen: Rect, logo: Rect) -> Rect {
+    Rect::from_min_size(
         Pos2::new(screen.center().x - LOADER_W / 2.0, logo.bottom() + LOGO_GAP),
         Vec2::new(LOADER_W, LOADER_H),
-    );
-    ui.painter().rect_filled(loader, 7.0, Color32::BLACK);
-    ui.painter().rect_stroke(
+    )
+}
+
+/// Draws the loader's rounded black well and its grey border.
+fn draw_loader_frame(ui: &Ui, loader: Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(loader, 7.0, Color32::BLACK);
+    painter.rect_stroke(
         loader,
         7.0,
-        Stroke::new(2.0, Color32::from_rgb(0xb2, 0xb2, 0xb2)),
+        Stroke::new(2.0, LOADER_BORDER),
         StrokeKind::Inside,
     );
+}
 
-    // The three blocks share one transform, so they slide left-to-right as a
-    // group from -30px to +150px over a 2s linear loop, clipped by the padding box.
+/// Draws the three gradient blocks at their position for `elapsed`.
+///
+/// The source animates a single transform, so the blocks keep a constant
+/// spacing and slide as a group; the clip rect reproduces `overflow:hidden`.
+fn draw_loader_blocks(ui: &Ui, loader: Rect, elapsed: f32) {
     let content = Rect::from_min_size(
         Pos2::new(loader.left() + 3.0, loader.top() + 4.0),
         Vec2::new(150.0, 20.0),
     );
     let clip = ui.painter().with_clip_rect(loader.shrink(2.0));
-    let t = (elapsed.rem_euclid(2.0)) / 2.0;
-    let dx = -30.0 + t * 180.0;
-    for i in 0..3 {
-        let bx = content.left() + dx + i as f32 * BLOCK_STEP;
+    let progress = elapsed.rem_euclid(LOADER_PERIOD) / LOADER_PERIOD;
+    let offset = -30.0 + progress * LOADER_TRAVEL;
+
+    for index in 0..3 {
+        let left = content.left() + offset + index as f32 * BLOCK_STEP;
         let block = Rect::from_min_size(
-            Pos2::new(bx, content.top()),
+            Pos2::new(left, content.top()),
             Vec2::new(BLOCK_W, content.height()),
         );
-        // `to bottom` -> vertical gradient.
         theme::gradient(&clip, block, &BLOCK_BG, true);
     }
+}
 
-    // Copyright (bottom-left) and Microsoft logo (bottom-right).
-    let text_color = Color32::from_rgba_unmultiplied(255, 255, 255, (opacity * 255.0) as u8);
+/// Draws the copyright line in the bottom-left corner.
+fn draw_copyright(ui: &Ui, screen: Rect, tint: Color32) {
     ui.painter().text(
         Pos2::new(screen.left() + INSET, screen.bottom() - INSET),
         Align2::LEFT_BOTTOM,
         "Copyright \u{00a9} Microsoft Corporation",
         FontId::proportional(16.0),
-        text_color,
+        tint,
     );
-    let (mw, mh) = assets
-        .size(ui.ctx(), "boot/xp_loading_mslogo.jpg")
-        .map(|s| (s.x, s.y))
-        .unwrap_or((MS_LOGO_W, 25.0));
-    let ms_h = if mw > 0.0 { MS_LOGO_W * mh / mw } else { 25.0 };
-    let ms = Rect::from_min_size(
-        Pos2::new(screen.right() - INSET - MS_LOGO_W, screen.bottom() - INSET - ms_h),
-        Vec2::new(MS_LOGO_W, ms_h),
+}
+
+/// Draws the Microsoft logotype in the bottom-right corner.
+fn draw_ms_logo(ui: &Ui, assets: &mut Assets, screen: Rect, tint: Color32) {
+    let size = image_size(
+        assets,
+        ui,
+        "boot/xp_loading_mslogo.jpg",
+        Vec2::new(MS_LOGO_W, MS_LOGO_FALLBACK_H),
     );
-    assets.image_tinted(ui.painter(), "boot/xp_loading_mslogo.jpg", ms, tint);
+    let height = scaled_height(size, MS_LOGO_W, MS_LOGO_FALLBACK_H);
+    let rect = Rect::from_min_size(
+        Pos2::new(
+            screen.right() - INSET - MS_LOGO_W,
+            screen.bottom() - INSET - height,
+        ),
+        Vec2::new(MS_LOGO_W, height),
+    );
+    assets.image_tinted(ui.painter(), "boot/xp_loading_mslogo.jpg", rect, tint);
 }

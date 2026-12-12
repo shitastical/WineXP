@@ -24,8 +24,8 @@
 //! `Mute` check box below that, with the master column's `Balance` row (the L/R
 //! thumb pair) at the bottom of the rack.
 //!
-//! Colours and bevels come from [`crate::theme`] (`vgrad` / `hgrad` / `bevel`,
-//! plus the XP dialog greys), the menu bar is the shared [`crate::menu`] widget,
+//! Colours and bevels come from [`crate::ui::theme`] (`vgrad` / `hgrad` / `bevel`,
+//! plus the XP dialog greys), the menu bar is the shared [`crate::ui::menu`] widget,
 //! and everything is painted with `egui` and driven by `ui.interact` + drag
 //! handling. No `unsafe` is used anywhere.
 //!
@@ -39,9 +39,9 @@ use egui::{
 };
 
 use crate::apps::{AppCtx, XpApp};
-use crate::fonts;
-use crate::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
-use crate::theme;
+use crate::ui::fonts;
+use crate::ui::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
+use crate::ui::theme;
 
 /// `wm.setCaption(t, "Volume Control")`.
 pub const WINDOW_TITLE: &str = "Volume Control";
@@ -58,17 +58,28 @@ const DEVICES: [&str; 3] = [
     "Realtek AC'97 Audio",
 ];
 
+/// Height of a channel caption beneath its fader, in points.
+const CAPTION_H: f32 = 13.0;
+/// Height of the `Mute` row beneath a caption, in points.
+const MUTE_H: f32 = 15.0;
+/// Height of the band the `Balance` row occupies at the bottom of the rack.
+const BALANCE_BAND: f32 = 34.0;
+
 // ---- model -------------------------------------------------------------------
 
 /// Which control set the rack shows (`Adjust volume for`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SetKind {
+    /// The playback controls: master volume plus every playback source.
     Playback,
+    /// The capture sources (`Recording Control` first).
     Recording,
+    /// The controls that are neither playback nor recording.
     Other,
 }
 
 impl SetKind {
+    /// The caption shown in the status bar and the Properties radio group.
     fn label(self) -> &'static str {
         match self {
             SetKind::Playback => "Playback",
@@ -104,9 +115,13 @@ struct Channel {
 /// open, mirroring the modal Properties / Advanced Controls / About boxes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialog {
+    /// Nothing is open; the rack accepts input.
     None,
+    /// `Options ▸ Properties`.
     Properties,
+    /// The `Advanced` button's tone and balance box.
     Advanced,
+    /// `Help ▸ About Volume Control`.
     About,
 }
 
@@ -135,19 +150,29 @@ pub struct SndVol {
     treble: f32,
     /// `Options ▸ Advanced Controls` — shows the `Advanced` button.
     advanced_controls: bool,
+    /// The dialog drawn over the rack, if any.
     dialog: Dialog,
     /// Staged copies of [`Self::sets`] while the Properties dialog is open
     /// (`OK` / `Apply` commits them, `Cancel` drops them).
     draft: [Vec<Channel>; 3],
+    /// The control set staged in the Properties dialog.
     draft_set: SetKind,
+    /// Index into [`DEVICES`] staged in the Properties dialog.
     draft_device: usize,
     /// Selected `Mixer device`, shown in the status bar.
     device: usize,
+    /// Open dropdown state shared by the menu bar.
     dropdown: DropdownState,
 }
 
+/// Builds one mixer channel with its caption and initial volume.
 fn chan(name: &'static str, volume: f32) -> Channel {
-    Channel { name, volume, muted: false, shown: true }
+    Channel {
+        name,
+        volume,
+        muted: false,
+        shown: true,
+    }
 }
 
 /// The canonical XP `Playback` control set (its master, `Volume`, comes first).
@@ -187,6 +212,7 @@ fn other_set() -> Vec<Channel> {
 }
 
 impl Default for SndVol {
+    /// Starts on the Playback set with every fader at its canonical XP level.
     fn default() -> Self {
         Self {
             sets: [playback_set(), recording_set(), other_set()],
@@ -209,11 +235,17 @@ impl Default for SndVol {
 // ---- app --------------------------------------------------------------------
 
 impl XpApp for SndVol {
+    /// Draws the mixer: the device strip, the channel faders and the menus.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         let area = ctx.content_rect;
 
         // Dialog face: the toolbar gradient the other ports share.
-        theme::hgrad(ui.painter(), area, theme::rgb(0xedede5), theme::rgb(0xede8cd));
+        theme::hgrad(
+            ui.painter(),
+            area,
+            theme::rgb(0xedede5),
+            theme::rgb(0xede8cd),
+        );
 
         // `appnavigation` strip (21px) with the white hairline under it.
         let menu_strip = Rect::from_min_size(area.min, Vec2::new(area.width(), 21.0));
@@ -272,11 +304,6 @@ impl SndVol {
         &self.sets[index]
     }
 
-    fn channels_mut(&mut self) -> &mut Vec<Channel> {
-        let index = self.set.index();
-        &mut self.sets[index]
-    }
-
     /// `Options ▸ Properties`: stage a copy of every set so `Cancel` is honest.
     fn open_properties(&mut self) {
         self.draft = self.sets.clone();
@@ -292,6 +319,7 @@ impl SndVol {
         self.device = self.draft_device;
     }
 
+    /// Applies one menu selection to the rack, a dialog, or the window.
     fn on_menu(&mut self, item: &str, ctx: &mut AppCtx) {
         match item {
             "Properties" => self.open_properties(),
@@ -307,7 +335,10 @@ impl SndVol {
         let font = FontId::proportional(11.0);
         let p = ui.painter();
         p.rect_filled(rect, 0.0, theme::rgb(0xf0f0ea));
-        p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, Color32::WHITE));
+        p.line_segment(
+            [rect.left_top(), rect.right_top()],
+            Stroke::new(1.0, Color32::WHITE),
+        );
 
         let panel = rect.shrink2(Vec2::new(3.0, 3.0));
         theme::bevel(p, panel, theme::rgb(0x9a9a90), Color32::WHITE);
@@ -331,22 +362,32 @@ impl SndVol {
         for k in 0..3 {
             for j in 0..3 - k {
                 let at = Pos2::new(grip.x - k as f32 * 3.0, grip.y - j as f32 * 3.0);
-                p.rect_filled(Rect::from_center_size(at, Vec2::splat(2.0)), 0.0, theme::rgb(0xb0b0a8));
+                p.rect_filled(
+                    Rect::from_center_size(at, Vec2::splat(2.0)),
+                    0.0,
+                    theme::rgb(0xb0b0a8),
+                );
             }
         }
     }
 
     /// `volcontents`: one column per shown control, plus the `Balance` row.
+    ///
     /// Returns the tool tip to paint (caption + percentage) when a fader is
-    /// hovered or dragged.
+    /// hovered or dragged, so the shell can draw it above every other widget.
+    /// `interactive` is false while a modal dialog is open: the rack stays
+    /// visible but ignores the pointer, exactly as XP's modal dialogs behave.
     fn rack(&mut self, ui: &mut Ui, area: Rect, interactive: bool) -> Option<(Rect, String)> {
         if area.width() < 80.0 || area.height() < 40.0 {
             return None;
         }
-        let mut tip = None;
 
         // The `Balance` row is reserved for the sets that have one.
-        let balance_band = if self.set == SetKind::Other { 0.0 } else { 34.0 };
+        let balance_band = if self.set == SetKind::Other {
+            0.0
+        } else {
+            BALANCE_BAND
+        };
         let row = Rect::from_min_max(
             Pos2::new(area.left() + 6.0, area.top() + 6.0),
             Pos2::new(area.right() - 6.0, area.bottom() - balance_band - 4.0),
@@ -367,134 +408,104 @@ impl SndVol {
         let col_w = ((row.width() - 8.0) / count as f32).clamp(34.0, 60.0);
         let x0 = row.left() + ((row.width() - col_w * count as f32) * 0.5).max(0.0);
 
-        const CAPTION_H: f32 = 13.0;
-        const MUTE_H: f32 = 15.0;
-
+        let mut tip = None;
+        let set_index = self.set.index();
         for (slot, &index) in shown.iter().enumerate() {
-            let col = Rect::from_min_size(
+            let column = Rect::from_min_size(
                 Pos2::new(x0 + slot as f32 * col_w, row.top()),
                 Vec2::new(col_w, row.height()),
             );
-            let mute_rect = Rect::from_min_size(
-                Pos2::new(col.left(), col.bottom() - MUTE_H),
-                Vec2::new(col_w, MUTE_H),
-            );
-            let caption_rect = Rect::from_min_size(
-                Pos2::new(col.left(), mute_rect.top() - CAPTION_H),
-                Vec2::new(col_w, CAPTION_H),
-            );
-            // 14px thumb + tick column.
-            let fader_w = (col_w - 6.0).clamp(20.0, 26.0);
-            let fader_rect = Rect::from_min_max(
-                Pos2::new(col.center().x - fader_w * 0.5, col.top()),
-                Pos2::new(col.center().x + fader_w * 0.5, caption_rect.top() - 3.0),
-            );
-
-            let (name, percent, alive, hot) = {
-                let set = self.channels_mut();
-                let channel = &mut set[index];
-                let fader = vfader(
-                    ui,
-                    fader_rect,
-                    ("sndvol-fader", index),
-                    &mut channel.volume,
-                    !channel.muted,
-                    interactive,
-                );
-                let mute = mute_row(ui, mute_rect, ("sndvol-mute", index), &mut channel.muted, interactive);
-                (
-                    channel.name,
-                    (channel.volume * 100.0).round() as i32,
-                    !channel.muted,
-                    fader.hot || mute.hot,
-                )
-            };
-
-            // The `<span class="name">` caption under the fader.
-            let caption_font = FontId::proportional(9.0);
-            let caption = theme::ellipsize(ui.painter(), name, &caption_font, col_w - 2.0);
-            ui.painter().text(
-                Pos2::new(col.center().x, caption_rect.center().y),
-                Align2::CENTER_CENTER,
-                caption,
-                caption_font,
-                if alive { Color32::BLACK } else { theme::rgba(0x000000, 130) },
+            let report = draw_channel_column(
+                ui,
+                column,
+                &mut self.sets[set_index][index],
+                index,
+                interactive,
             );
 
             // Etched divider between the master control and the rest.
             if slot == 0 && count > 1 {
-                let x = col.right();
-                let p = ui.painter();
-                p.line_segment(
-                    [Pos2::new(x - 1.0, row.top()), Pos2::new(x - 1.0, row.bottom())],
-                    Stroke::new(1.0, Color32::WHITE),
-                );
-                p.line_segment(
-                    [Pos2::new(x, row.top()), Pos2::new(x, row.bottom())],
-                    Stroke::new(1.0, theme::rgb(0x9a9a90)),
-                );
+                draw_column_divider(ui, column, row);
             }
-
-            if hot && interactive {
-                tip = Some((fader_rect, format!("{name}: {percent}%")));
+            if report.hot && interactive {
+                tip = Some(report.tip);
             }
         }
 
         if balance_band > 0.0 {
-            let band = Rect::from_min_max(
-                Pos2::new(area.left() + 6.0, area.bottom() - balance_band),
-                Pos2::new(area.right() - 6.0, area.bottom() - 2.0),
-            );
-            let font = FontId::proportional(11.0);
-            ui.painter().text(
-                Pos2::new(band.left() + 2.0, band.center().y),
-                Align2::LEFT_CENTER,
-                "Balance",
-                font.clone(),
-                Color32::BLACK,
-            );
-
-            let left_x = band.left() + measure(ui, "Balance", &font) + 22.0;
-            let right_x = if self.advanced_controls { band.right() - 78.0 } else { band.right() - 4.0 };
-            let rows = Rect::from_min_size(
-                Pos2::new(left_x + 12.0, band.top() + 1.0),
-                Vec2::new((right_x - left_x).max(48.0), 30.0),
-            );
-            let small = FontId::proportional(9.0);
-            ui.painter().text(
-                Pos2::new(left_x, rows.top() + 6.5),
-                Align2::RIGHT_CENTER,
-                "L",
-                small.clone(),
-                Color32::BLACK,
-            );
-            ui.painter().text(
-                Pos2::new(left_x, rows.top() + 20.0),
-                Align2::RIGHT_CENTER,
-                "R",
-                small,
-                Color32::BLACK,
-            );
-
-            let [left_balance, right_balance] = &mut self.balance;
-            let pair = balance_pair(ui, rows, left_balance, right_balance, !self.stereo, interactive);
-            if pair.hot {
-                let label = if self.stereo { "Stereo balance" } else { "Balance" };
-                tip = Some((rows, label.to_owned()));
-            }
-
-            if self.advanced_controls {
-                let button = Rect::from_min_size(
-                    Pos2::new(band.right() - 72.0, band.center().y - 11.0),
-                    Vec2::new(72.0, 22.0),
-                );
-                if winbutton(ui, ("sndvol-advanced-button", 0), button, "Advanced", true) {
-                    self.dialog = Dialog::Advanced;
-                }
+            if let Some(reported) = self.draw_balance_row(ui, area, balance_band, interactive) {
+                tip = Some(reported);
             }
         }
 
         tip
+    }
+
+    /// The `Balance` band at the bottom of the rack, plus the `Advanced` button
+    /// when `Options ▸ Advanced Controls` is on.
+    ///
+    /// Returns the tool tip anchor and text when one of the two thumbs is hot.
+    fn draw_balance_row(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        balance_band: f32,
+        interactive: bool,
+    ) -> Option<(Rect, String)> {
+        let band = Rect::from_min_max(
+            Pos2::new(area.left() + 6.0, area.bottom() - balance_band),
+            Pos2::new(area.right() - 6.0, area.bottom() - 2.0),
+        );
+        let font = FontId::proportional(11.0);
+        ui.painter().text(
+            Pos2::new(band.left() + 2.0, band.center().y),
+            Align2::LEFT_CENTER,
+            "Balance",
+            font.clone(),
+            Color32::BLACK,
+        );
+
+        let left_x = band.left() + measure(ui, "Balance", &font) + 22.0;
+        let right_x = if self.advanced_controls {
+            band.right() - 78.0
+        } else {
+            band.right() - 4.0
+        };
+        let rows = Rect::from_min_size(
+            Pos2::new(left_x + 12.0, band.top() + 1.0),
+            Vec2::new((right_x - left_x).max(48.0), 30.0),
+        );
+        draw_balance_labels(ui, left_x, &rows);
+
+        let [left_balance, right_balance] = &mut self.balance;
+        let pair = balance_pair(
+            ui,
+            rows,
+            left_balance,
+            right_balance,
+            !self.stereo,
+            interactive,
+        );
+
+        if self.advanced_controls {
+            let button = Rect::from_min_size(
+                Pos2::new(band.right() - 72.0, band.center().y - 11.0),
+                Vec2::new(72.0, 22.0),
+            );
+            if winbutton(ui, ("sndvol-advanced-button", 0), button, "Advanced", true) {
+                self.dialog = Dialog::Advanced;
+            }
+        }
+
+        if !pair.hot {
+            return None;
+        }
+        let label = if self.stereo {
+            "Stereo balance"
+        } else {
+            "Balance"
+        };
+        Some((rows, label.to_owned()))
     }
 
     /// `Options ▸ Properties`.
@@ -521,8 +532,14 @@ impl SndVol {
             fonts::bold(11.0),
             Color32::BLACK,
         );
-        let combo = Rect::from_min_size(Pos2::new(left, body.top() + 20.0), Vec2::new(right - left, 20.0));
-        if ui.interact(combo, Id::new(("sndvol-device", 0)), Sense::click()).clicked() {
+        let combo = Rect::from_min_size(
+            Pos2::new(left, body.top() + 20.0),
+            Vec2::new(right - left, 20.0),
+        );
+        if ui
+            .interact(combo, Id::new(("sndvol-device", 0)), Sense::click())
+            .clicked()
+        {
             self.draft_device = (self.draft_device + 1) % DEVICES.len();
         }
         ui.painter().rect_filled(combo, 0.0, Color32::WHITE);
@@ -546,13 +563,23 @@ impl SndVol {
         );
 
         // `Adjust volume for`.
-        let group1 = Rect::from_min_size(Pos2::new(left, body.top() + 48.0), Vec2::new(right - left, 34.0));
+        let group1 = Rect::from_min_size(
+            Pos2::new(left, body.top() + 48.0),
+            Vec2::new(right - left, 34.0),
+        );
         groupbox(ui, group1, "Adjust volume for");
         let mut x = group1.left() + 8.0;
         for kind in [SetKind::Playback, SetKind::Recording, SetKind::Other] {
             let width = 17.0 + measure(ui, kind.label(), &font) + 12.0;
-            let row = Rect::from_min_size(Pos2::new(x, group1.top() + 12.0), Vec2::new(width, 15.0));
-            if radio_row(ui, ("sndvol-set", kind.index()), row, kind.label(), self.draft_set == kind) {
+            let row =
+                Rect::from_min_size(Pos2::new(x, group1.top() + 12.0), Vec2::new(width, 15.0));
+            if radio_row(
+                ui,
+                ("sndvol-set", kind.index()),
+                row,
+                kind.label(),
+                self.draft_set == kind,
+            ) {
                 self.draft_set = kind;
             }
             x += width;
@@ -604,8 +631,7 @@ impl SndVol {
         let apply = Rect::from_min_size(Pos2::new(right - button.x, buttons_y), button);
         let cancel =
             Rect::from_min_size(Pos2::new(right - button.x * 2.0 - 6.0, buttons_y), button);
-        let ok =
-            Rect::from_min_size(Pos2::new(right - button.x * 3.0 - 12.0, buttons_y), button);
+        let ok = Rect::from_min_size(Pos2::new(right - button.x * 3.0 - 12.0, buttons_y), button);
         if winbutton(ui, ("sndvol-ok", 0), ok, "OK", true) {
             self.commit_draft();
             self.dialog = Dialog::None;
@@ -634,7 +660,10 @@ impl SndVol {
         let right = body.right() - 10.0;
 
         // `Tone Controls`.
-        let group1 = Rect::from_min_size(Pos2::new(left, body.top() + 8.0), Vec2::new(right - left, 56.0));
+        let group1 = Rect::from_min_size(
+            Pos2::new(left, body.top() + 8.0),
+            Vec2::new(right - left, 56.0),
+        );
         groupbox(ui, group1, "Tone Controls");
         for (index, label) in ["Bass", "Treble"].into_iter().enumerate() {
             let y = group1.top() + 22.0 + index as f32 * 18.0;
@@ -654,18 +683,31 @@ impl SndVol {
             } else {
                 ("sndvol-treble", 0)
             };
-            let value = if index == 0 { &mut self.bass } else { &mut self.treble };
+            let value = if index == 0 {
+                &mut self.bass
+            } else {
+                &mut self.treble
+            };
             hfader(ui, track, id, value, true);
         }
 
         // `Other Controls`: the `1 Balance` / `1 Stereo` choice.
-        let group2 = Rect::from_min_size(Pos2::new(left, body.top() + 70.0), Vec2::new(right - left, 46.0));
+        let group2 = Rect::from_min_size(
+            Pos2::new(left, body.top() + 70.0),
+            Vec2::new(right - left, 46.0),
+        );
         groupbox(ui, group2, "Other Controls");
-        let row_a = Rect::from_min_size(Pos2::new(group2.left() + 10.0, group2.top() + 12.0), Vec2::new(120.0, 15.0));
+        let row_a = Rect::from_min_size(
+            Pos2::new(group2.left() + 10.0, group2.top() + 12.0),
+            Vec2::new(120.0, 15.0),
+        );
         if radio_row(ui, ("sndvol-stereo", 0), row_a, "1 Balance", !self.stereo) {
             self.stereo = false;
         }
-        let row_b = Rect::from_min_size(Pos2::new(group2.left() + 10.0, group2.top() + 28.0), Vec2::new(120.0, 15.0));
+        let row_b = Rect::from_min_size(
+            Pos2::new(group2.left() + 10.0, group2.top() + 28.0),
+            Vec2::new(120.0, 15.0),
+        );
         if radio_row(ui, ("sndvol-stereo", 1), row_b, "1 Stereo", self.stereo) {
             self.stereo = true;
         }
@@ -694,7 +736,10 @@ impl SndVol {
         let font = FontId::proportional(11.0);
         speaker_glyph(
             ui.painter(),
-            Rect::from_min_size(Pos2::new(body.left() + 16.0, body.top() + 14.0), Vec2::splat(36.0)),
+            Rect::from_min_size(
+                Pos2::new(body.left() + 16.0, body.top() + 14.0),
+                Vec2::splat(36.0),
+            ),
         );
         let text_x = body.left() + 66.0;
         ui.painter().text(
@@ -738,6 +783,118 @@ impl SndVol {
 
 // ---- widgets ----------------------------------------------------------------
 
+/// What one channel column reported after drawing itself.
+struct ColumnReport {
+    /// The fader or its `Mute` box is hovered or being dragged.
+    hot: bool,
+    /// Tool tip anchor and text; only meaningful when `hot`.
+    tip: (Rect, String),
+}
+
+/// Draws one mixer column: fader, caption, and `Mute` box.
+///
+/// The column is the whole `volentry` from the original markup, so keeping it
+/// in one function lets the rack stay a simple loop over visible channels.
+fn draw_channel_column(
+    ui: &mut Ui,
+    column: Rect,
+    channel: &mut Channel,
+    index: usize,
+    interactive: bool,
+) -> ColumnReport {
+    let mute_rect = Rect::from_min_size(
+        Pos2::new(column.left(), column.bottom() - MUTE_H),
+        Vec2::new(column.width(), MUTE_H),
+    );
+    let caption_rect = Rect::from_min_size(
+        Pos2::new(column.left(), mute_rect.top() - CAPTION_H),
+        Vec2::new(column.width(), CAPTION_H),
+    );
+
+    // 14px thumb plus the tick column; the fader stops above the caption.
+    let fader_w = (column.width() - 6.0).clamp(20.0, 26.0);
+    let fader_rect = Rect::from_min_max(
+        Pos2::new(column.center().x - fader_w * 0.5, column.top()),
+        Pos2::new(column.center().x + fader_w * 0.5, caption_rect.top() - 3.0),
+    );
+
+    let fader = vfader(
+        ui,
+        fader_rect,
+        ("sndvol-fader", index),
+        &mut channel.volume,
+        !channel.muted,
+        interactive,
+    );
+    let mute = mute_row(
+        ui,
+        mute_rect,
+        ("sndvol-mute", index),
+        &mut channel.muted,
+        interactive,
+    );
+    draw_channel_caption(ui, caption_rect, channel.name, !channel.muted);
+
+    let percent = (channel.volume * 100.0).round() as i32;
+    ColumnReport {
+        hot: fader.hot || mute.hot,
+        tip: (fader_rect, format!("{}: {percent}%", channel.name)),
+    }
+}
+
+/// The `<span class="name">` caption under a fader.
+///
+/// A muted channel is drawn greyed, matching the original's `.muted` styling;
+/// the text is ellipsized rather than clipped because XP captions are fixed
+/// width.
+fn draw_channel_caption(ui: &Ui, rect: Rect, name: &str, alive: bool) {
+    let font = FontId::proportional(9.0);
+    let caption = theme::ellipsize(ui.painter(), name, &font, rect.width() - 2.0);
+    let colour = if alive {
+        Color32::BLACK
+    } else {
+        theme::rgba(0x000000, 130)
+    };
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, caption, font, colour);
+}
+
+/// The one-pixel etched rule that separates the master column from the rest.
+fn draw_column_divider(ui: &Ui, column: Rect, row: Rect) {
+    let x = column.right();
+    let p = ui.painter();
+    p.line_segment(
+        [
+            Pos2::new(x - 1.0, row.top()),
+            Pos2::new(x - 1.0, row.bottom()),
+        ],
+        Stroke::new(1.0, Color32::WHITE),
+    );
+    p.line_segment(
+        [Pos2::new(x, row.top()), Pos2::new(x, row.bottom())],
+        Stroke::new(1.0, theme::rgb(0x9a9a90)),
+    );
+}
+
+/// The `L` / `R` captions to the left of the `Balance` thumbs.
+fn draw_balance_labels(ui: &Ui, left_x: f32, rows: &Rect) {
+    let small = FontId::proportional(9.0);
+    ui.painter().text(
+        Pos2::new(left_x, rows.top() + 6.5),
+        Align2::RIGHT_CENTER,
+        "L",
+        small.clone(),
+        Color32::BLACK,
+    );
+    ui.painter().text(
+        Pos2::new(left_x, rows.top() + 20.0),
+        Align2::RIGHT_CENTER,
+        "R",
+        small,
+        Color32::BLACK,
+    );
+}
+
 /// One channel fader: `input[type=range].vertical.segmented` — a recessed groove
 /// with ten tick marks beside it and a 3D thumb the user drags. Scrolling over a
 /// hovered fader nudges it, and a muted channel (`alive == false`) is greyed out.
@@ -750,7 +907,10 @@ fn vfader(
     interactive: bool,
 ) -> Slider {
     if rect.height() < 20.0 || rect.width() < 8.0 {
-        return Slider { hot: false, changed: false };
+        return Slider {
+            hot: false,
+            changed: false,
+        };
     }
     let mut hot = false;
     let mut changed = false;
@@ -766,10 +926,7 @@ fn vfader(
         if resp.dragged() || resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let next = ((travel_bot - pos.y) / travel).clamp(0.0, 1.0);
-                if (next - *value).abs() > 1.0e-6 {
-                    *value = next;
-                    changed = true;
-                }
+                changed = drag_value(value, next);
             }
         } else if resp.hovered() {
             // Wheel up (a positive delta) raises the fader.
@@ -782,22 +939,49 @@ fn vfader(
     }
 
     let cx = rect.center().x;
-    let groove = Rect::from_center_size(Pos2::new(cx, rect.center().y), Vec2::new(6.0, rect.height()));
-    p.rect_filled(groove, 0.0, if alive { theme::rgb(0xf7f7f3) } else { theme::rgb(0xefefe8) });
+    let groove = Rect::from_center_size(
+        Pos2::new(cx, rect.center().y),
+        Vec2::new(6.0, rect.height()),
+    );
+    p.rect_filled(
+        groove,
+        0.0,
+        if alive {
+            theme::rgb(0xf7f7f3)
+        } else {
+            theme::rgb(0xefefe8)
+        },
+    );
     theme::bevel(
         &p,
         groove,
-        if alive { theme::rgb(0x8d8d8d) } else { theme::rgb(0xc4c4bb) },
-        if alive { Color32::WHITE } else { theme::rgb(0xf2f2ec) },
+        if alive {
+            theme::rgb(0x8d8d8d)
+        } else {
+            theme::rgb(0xc4c4bb)
+        },
+        if alive {
+            Color32::WHITE
+        } else {
+            theme::rgb(0xf2f2ec)
+        },
     );
 
     // `segmented`: the ten-step scale beside the groove.
     if rect.width() >= 22.0 {
+        let tick_colour = if alive {
+            theme::rgb(0x9a9a9a)
+        } else {
+            theme::rgb(0xd2d2c9)
+        };
         for step in 0..=10 {
             let y = travel_bot - travel * (step as f32 / 10.0);
             p.line_segment(
-                [Pos2::new(groove.right() + 2.0, y), Pos2::new(groove.right() + 5.0, y)],
-                Stroke::new(1.0, if alive { theme::rgb(0x9a9a9a) } else { theme::rgb(0xd2d2c9) }),
+                [
+                    Pos2::new(groove.right() + 2.0, y),
+                    Pos2::new(groove.right() + 5.0, y),
+                ],
+                Stroke::new(1.0, tick_colour),
             );
         }
     }
@@ -811,19 +995,38 @@ fn vfader(
         p.rect_stroke(
             thumb,
             2.0,
-            Stroke::new(1.0, if hot { theme::rgb(0x3c7fb1) } else { theme::rgb(0x7f9db9) }),
+            Stroke::new(
+                1.0,
+                if hot {
+                    theme::rgb(0x3c7fb1)
+                } else {
+                    theme::rgb(0x7f9db9)
+                },
+            ),
             StrokeKind::Inside,
         );
     } else {
         theme::vgrad(&p, thumb, theme::rgb(0xf3f3ee), theme::rgb(0xe3e3db));
-        p.rect_stroke(thumb, 2.0, Stroke::new(1.0, theme::rgb(0xc3c3ba)), StrokeKind::Inside);
+        p.rect_stroke(
+            thumb,
+            2.0,
+            Stroke::new(1.0, theme::rgb(0xc3c3ba)),
+            StrokeKind::Inside,
+        );
     }
     p.line_segment(
         [
             Pos2::new(thumb.left() + 2.0, thumb.center().y),
             Pos2::new(thumb.right() - 2.0, thumb.center().y),
         ],
-        Stroke::new(1.0, if alive { theme::rgb(0xb0b0b0) } else { theme::rgb(0xd2d2cd) }),
+        Stroke::new(
+            1.0,
+            if alive {
+                theme::rgb(0xb0b0b0)
+            } else {
+                theme::rgb(0xd2d2cd)
+            },
+        ),
     );
 
     Slider { hot, changed }
@@ -861,20 +1064,34 @@ fn mute_row(
         Align2::RIGHT_CENTER,
         "Mute",
         font,
-        if *muted { theme::rgba(0x000000, 130) } else { Color32::BLACK },
+        if *muted {
+            theme::rgba(0x000000, 130)
+        } else {
+            Color32::BLACK
+        },
     );
     p.rect_filled(box_rect, 0.0, Color32::WHITE);
     p.rect_stroke(
         box_rect,
         0.0,
-        Stroke::new(1.0, if hot { theme::rgb(0x3c7fb1) } else { theme::rgb(0x7f9db9) }),
+        Stroke::new(
+            1.0,
+            if hot {
+                theme::rgb(0x3c7fb1)
+            } else {
+                theme::rgb(0x7f9db9)
+            },
+        ),
         StrokeKind::Inside,
     );
     if *muted {
         check_mark(&p, box_rect, theme::rgb(0x1a1a1a));
     }
 
-    Slider { hot, changed: false }
+    Slider {
+        hot,
+        changed: false,
+    }
 }
 
 /// The `Balance` row: one thumb per channel — the L/R *pair*. With the Advanced
@@ -915,13 +1132,25 @@ fn balance_pair(
         );
     }
 
-    Slider { hot: upper.hot || lower.hot, changed: upper.changed || lower.changed }
+    Slider {
+        hot: upper.hot || lower.hot,
+        changed: upper.changed || lower.changed,
+    }
 }
 
 /// A horizontal fader (`input[type=range]` laid on its side).
-fn hfader(ui: &mut Ui, rect: Rect, id: (&'static str, usize), value: &mut f32, interactive: bool) -> Slider {
+fn hfader(
+    ui: &mut Ui,
+    rect: Rect,
+    id: (&'static str, usize),
+    value: &mut f32,
+    interactive: bool,
+) -> Slider {
     if rect.width() < 16.0 {
-        return Slider { hot: false, changed: false };
+        return Slider {
+            hot: false,
+            changed: false,
+        };
     }
     let p = ui.painter().clone();
     let thumb_w = 11.0f32.min(rect.width() * 0.5);
@@ -933,12 +1162,10 @@ fn hfader(ui: &mut Ui, rect: Rect, id: (&'static str, usize), value: &mut f32, i
         hot = resp.hovered() || resp.dragged();
         if resp.dragged() || resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let next = ((pos.x - rect.left() - thumb_w * 0.5) / (rect.width() - thumb_w).max(1.0))
-                    .clamp(0.0, 1.0);
-                if (next - *value).abs() > 1.0e-6 {
-                    *value = next;
-                    changed = true;
-                }
+                let next = ((pos.x - rect.left() - thumb_w * 0.5)
+                    / (rect.width() - thumb_w).max(1.0))
+                .clamp(0.0, 1.0);
+                changed = drag_value(value, next);
             }
         }
     }
@@ -962,7 +1189,14 @@ fn hfader(ui: &mut Ui, rect: Rect, id: (&'static str, usize), value: &mut f32, i
     p.rect_stroke(
         thumb,
         2.0,
-        Stroke::new(1.0, if hot { theme::rgb(0x3c7fb1) } else { theme::rgb(0x7f9db9) }),
+        Stroke::new(
+            1.0,
+            if hot {
+                theme::rgb(0x3c7fb1)
+            } else {
+                theme::rgb(0x7f9db9)
+            },
+        ),
         StrokeKind::Inside,
     );
     p.line_segment(
@@ -991,19 +1225,41 @@ fn checkbox_row(
     if enabled && resp.clicked() {
         *value = !*value;
     }
-    let box_rect = Rect::from_min_size(Pos2::new(rect.left(), rect.center().y - 6.5), Vec2::splat(13.0));
-    p.rect_filled(box_rect, 0.0, if enabled { Color32::WHITE } else { theme::rgb(0xf0f0ea) });
+    let box_rect = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.center().y - 6.5),
+        Vec2::splat(13.0),
+    );
+    p.rect_filled(
+        box_rect,
+        0.0,
+        if enabled {
+            Color32::WHITE
+        } else {
+            theme::rgb(0xf0f0ea)
+        },
+    );
     p.rect_stroke(
         box_rect,
         0.0,
-        Stroke::new(1.0, if enabled { theme::rgb(0x7f9db9) } else { theme::rgb(0xb5b5ac) }),
+        Stroke::new(
+            1.0,
+            if enabled {
+                theme::rgb(0x7f9db9)
+            } else {
+                theme::rgb(0xb5b5ac)
+            },
+        ),
         StrokeKind::Inside,
     );
     if *value {
         check_mark(
             &p,
             box_rect,
-            if enabled { theme::rgb(0x1a1a1a) } else { Color32::from_gray(150) },
+            if enabled {
+                theme::rgb(0x1a1a1a)
+            } else {
+                Color32::from_gray(150)
+            },
         );
     }
     p.text(
@@ -1011,13 +1267,23 @@ fn checkbox_row(
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(11.0),
-        if enabled { Color32::BLACK } else { Color32::from_gray(140) },
+        if enabled {
+            Color32::BLACK
+        } else {
+            Color32::from_gray(140)
+        },
     );
     enabled && resp.clicked()
 }
 
 /// A dialog radio button; returns `true` when it is clicked.
-fn radio_row(ui: &mut Ui, id: (&'static str, usize), rect: Rect, label: &str, selected: bool) -> bool {
+fn radio_row(
+    ui: &mut Ui,
+    id: (&'static str, usize),
+    rect: Rect,
+    label: &str,
+    selected: bool,
+) -> bool {
     let p = ui.painter().clone();
     let resp = ui.interact(rect, Id::new(id), Sense::click());
     let centre = Pos2::new(rect.left() + 6.5, rect.center().y);
@@ -1037,20 +1303,41 @@ fn radio_row(ui: &mut Ui, id: (&'static str, usize), rect: Rect, label: &str, se
 }
 
 /// An XP push button (`OK` / `Cancel` / `Apply` / `Close` / `Advanced`).
-fn winbutton(ui: &mut Ui, id: (&'static str, usize), rect: Rect, label: &str, enabled: bool) -> bool {
+fn winbutton(
+    ui: &mut Ui,
+    id: (&'static str, usize),
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+) -> bool {
     let p = ui.painter().clone();
     let resp = ui.interact(rect, Id::new(id), Sense::click());
     let hovered = enabled && resp.hovered();
     theme::vgrad(
         &p,
         rect,
-        if hovered { theme::rgb(0xfdf5e8) } else { theme::rgb(0xf7f7f4) },
-        if hovered { theme::rgb(0xf6cf9c) } else { theme::rgb(0xdedfd7) },
+        if hovered {
+            theme::rgb(0xfdf5e8)
+        } else {
+            theme::rgb(0xf7f7f4)
+        },
+        if hovered {
+            theme::rgb(0xf6cf9c)
+        } else {
+            theme::rgb(0xdedfd7)
+        },
     );
     p.rect_stroke(
         rect,
         3.0,
-        Stroke::new(1.0, if enabled { theme::rgb(0x003c74) } else { theme::rgb(0x9a9a90) }),
+        Stroke::new(
+            1.0,
+            if enabled {
+                theme::rgb(0x003c74)
+            } else {
+                theme::rgb(0x9a9a90)
+            },
+        ),
         StrokeKind::Inside,
     );
     p.text(
@@ -1058,15 +1345,23 @@ fn winbutton(ui: &mut Ui, id: (&'static str, usize), rect: Rect, label: &str, en
         Align2::CENTER_CENTER,
         label,
         fonts::bold(11.0),
-        if enabled { Color32::BLACK } else { Color32::from_gray(150) },
+        if enabled {
+            Color32::BLACK
+        } else {
+            Color32::from_gray(150)
+        },
     );
     enabled && resp.clicked()
 }
 
 /// A titled group box (the XP dialog `grouper` bevel).
 fn groupbox(ui: &Ui, rect: Rect, heading: &str) {
-    ui.painter()
-        .rect_stroke(rect, 5.0, Stroke::new(1.0, theme::rgb(0xd0d0bf)), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, theme::rgb(0xd0d0bf)),
+        StrokeKind::Inside,
+    );
     let patch = Rect::from_min_size(
         Pos2::new(rect.left() + 8.0, rect.top() - 8.0),
         Vec2::new(measure(ui, heading, &fonts::bold(11.0)) + 6.0, 16.0),
@@ -1086,7 +1381,12 @@ fn groupbox(ui: &Ui, rect: Rect, heading: &str) {
 fn dialog_frame(ui: &mut Ui, rect: Rect, title: &str) -> (Rect, bool) {
     let p = ui.painter().clone();
     p.rect_filled(rect, 3.0, theme::rgb(0xf0f0ea));
-    p.rect_stroke(rect, 3.0, Stroke::new(1.0, theme::rgb(0x0a246a)), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0, theme::rgb(0x0a246a)),
+        StrokeKind::Inside,
+    );
 
     let caption = Rect::from_min_size(
         Pos2::new(rect.left() + 3.0, rect.top() + 3.0),
@@ -1105,10 +1405,19 @@ fn dialog_frame(ui: &mut Ui, rect: Rect, title: &str) -> (Rect, bool) {
         Pos2::new(caption.right() - 9.0, caption.center().y),
         Vec2::new(14.0, 13.0),
     );
-    let resp = ui.interact(close, Id::new(("sndvol-dialog-close", title)), Sense::click());
+    let resp = ui.interact(
+        close,
+        Id::new(("sndvol-dialog-close", title)),
+        Sense::click(),
+    );
     if resp.hovered() {
         theme::vgrad(&p, close, theme::rgb(0xe0605a), theme::rgb(0xb8362f));
-        p.rect_stroke(close, 2.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+        p.rect_stroke(
+            close,
+            2.0,
+            Stroke::new(1.0, Color32::WHITE),
+            StrokeKind::Inside,
+        );
     }
     let centre = close.center();
     p.line_segment(
@@ -1147,7 +1456,12 @@ fn tooltip(ui: &mut Ui, anchor: Rect, text: &str, area: Rect) {
     );
     let p = ui.painter();
     p.rect_filled(rect, 0.0, theme::rgb(0xffffe1));
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, Color32::BLACK),
+        StrokeKind::Inside,
+    );
     p.text(
         Pos2::new(rect.left() + 4.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -1157,6 +1471,19 @@ fn tooltip(ui: &mut Ui, anchor: Rect, text: &str, area: Rect) {
     );
 }
 
+/// Stores a dragged fader value, reporting whether it actually moved.
+///
+/// Comparing before assigning keeps a stationary pointer from marking the value
+/// as edited on every frame.
+fn drag_value(current: &mut f32, next: f32) -> bool {
+    if (next - *current).abs() <= 1.0e-6 {
+        return false;
+    }
+    *current = next;
+    true
+}
+
+/// Draws the tick inside a checked XP check box.
 fn check_mark(painter: &Painter, box_rect: Rect, color: Color32) {
     let at = |fx: f32, fy: f32| {
         Pos2::new(
@@ -1170,6 +1497,7 @@ fn check_mark(painter: &Painter, box_rect: Rect, color: Color32) {
     ));
 }
 
+/// Draws the small solid triangle that marks a combo box.
 fn down_arrow(painter: &Painter, at: Pos2, color: Color32) {
     painter.add(Shape::convex_polygon(
         vec![
@@ -1244,6 +1572,7 @@ fn build_menus(advanced: bool) -> Vec<DropdownMenu> {
     ]
 }
 
+/// Measures one line of text in the given font, in points.
 fn measure(ui: &Ui, text: &str, font: &FontId) -> f32 {
     ui.painter()
         .layout_no_wrap(text.to_owned(), font.clone(), Color32::BLACK)

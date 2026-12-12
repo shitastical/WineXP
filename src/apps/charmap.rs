@@ -15,36 +15,44 @@
 //! says plainly that there is no system clipboard in WineXP rather than
 //! pretending the characters were copied.
 //!
-//! The Start menu's own "Character Map" entry (in [`crate::startmenu`]) supplies
+//! The Start menu's own "Character Map" entry (in [`crate::ui::startmenu`]) supplies
 //! [`WINDOW_ICON`]; colours, bevels and the painted controls match the rest of
 //! the applets (see `src/apps/displayprops.rs`).
 
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::apps::{AppCtx, XpApp};
-use crate::fonts;
-use crate::theme;
+use crate::ui::fonts;
+use crate::ui::theme;
 
 /// `wm.setCaption(t, "Character Map")`.
 pub const WINDOW_TITLE: &str = "Character Map";
 /// The icon the Start menu uses for Character Map.
 pub const WINDOW_ICON: &str = "windowsIcons/127(16x16).png";
-/// The applet's size.
+/// The applet's width.
 pub const WINDOW_WIDTH: f32 = 470.0;
+/// The applet's height.
 pub const WINDOW_HEIGHT: f32 = 430.0;
 
 /// The `Font:` list (the families the bundled faces stand in for).
 const FONTS: [&str; 4] = ["Arial", "Times New Roman", "Courier New", "Lucida Console"];
-/// Grid geometry: XP's cell grid, as many rows as fit the pane.
+/// How many glyph cells sit across one page of the grid.
 const COLUMNS: usize = 8;
+/// How many glyph cells sit down one page of the grid.
 const ROWS: usize = 6;
+/// Width of one glyph cell, in points.
 const CELL_W: f32 = 40.0;
+/// Height of one glyph cell, in points.
 const CELL_H: f32 = 34.0;
 /// How many code points one page of the grid shows.
 const PAGE: usize = COLUMNS * ROWS;
+/// What the Copy button says instead of claiming a clipboard copy.
+const NOTE_NO_CLIPBOARD: &str =
+    "WineXP has no system clipboard; the characters stay in \"Characters to copy:\".";
 
 /// The applet's state.
 pub struct CharMap {
+    /// Index into [`FONTS`] of the family the glyphs are drawn in.
     font: usize,
     /// The character selected in the grid.
     selected: u32,
@@ -57,6 +65,7 @@ pub struct CharMap {
 }
 
 impl Default for CharMap {
+    /// Opens on Arial at the start of the printable range, with nothing typed.
     fn default() -> Self {
         Self {
             font: 0,
@@ -69,66 +78,96 @@ impl Default for CharMap {
 }
 
 impl XpApp for CharMap {
+    /// The applet's fixed window size.
     fn natural_size(&self) -> Option<Vec2> {
         Some(Vec2::new(WINDOW_WIDTH, WINDOW_HEIGHT))
     }
 
+    /// Draws the applet: font row, glyph grid, copy row, then the status bar.
+    ///
+    /// The bands are painted in the order the applet lays them out, so a click
+    /// taken by the grid is already reflected in the status bar this frame.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         let area = ctx.content_rect;
-        let p = ui.painter().clone();
-        p.rect_filled(area, 0.0, theme::rgb(0xf0f0ea));
+        let painter = ui.painter().clone();
+        painter.rect_filled(area, 0.0, theme::rgb(0xf0f0ea));
         let inner = area.shrink(8.0);
 
-        // ---- `Font:` combo ---------------------------------------------------
-        p.text(
+        self.draw_font_row(ui, inner);
+        let grid = self.draw_glyph_grid(ui, &painter, inner);
+        self.draw_copy_row(ui, &painter, inner, grid);
+        self.draw_status(&painter, inner);
+    }
+}
+
+impl CharMap {
+    /// Draws the `Font:` caption and the combo box that cycles the family.
+    fn draw_font_row(&mut self, ui: &mut Ui, inner: Rect) {
+        ui.painter().text(
             Pos2::new(inner.left(), inner.top() + 4.0),
             Align2::LEFT_TOP,
             "Font:",
             FontId::proportional(11.0),
             Color32::BLACK,
         );
-        let font_combo = Rect::from_min_size(
+        let combo = Rect::from_min_size(
             Pos2::new(inner.left() + 34.0, inner.top()),
             Vec2::new(inner.width() - 34.0, 21.0),
         );
-        if combobox(ui, "cm-font", font_combo, FONTS[self.font]) {
+        if combobox(ui, "cm-font", combo, FONTS[self.font]) {
             self.font = (self.font + 1) % FONTS.len();
             self.page_start = 0x0020;
             self.selected = 0x0020;
         }
+    }
 
-        // ---- the glyph grid --------------------------------------------------
+    /// Draws the bordered glyph grid plus its scroll bar, and returns the grid.
+    ///
+    /// Returns the rectangle because the copy row is anchored to its bottom
+    /// edge; passing it back keeps that offset in one place.
+    fn draw_glyph_grid(&mut self, ui: &mut Ui, painter: &egui::Painter, inner: Rect) -> Rect {
         let grid = Rect::from_min_size(
             Pos2::new(inner.left(), inner.top() + 30.0),
             Vec2::new(COLUMNS as f32 * CELL_W, ROWS as f32 * CELL_H),
         );
-        p.rect_filled(grid, 0.0, Color32::WHITE);
-        p.rect_stroke(grid, 0.0, Stroke::new(1.0, theme::rgb(0x7f9db9)), StrokeKind::Inside);
-        self.grid(ui, &p, grid);
-
-        // The applet's scroll bar, paging the code-point range.
+        painter.rect_filled(grid, 0.0, Color32::WHITE);
+        painter.rect_stroke(
+            grid,
+            0.0,
+            Stroke::new(1.0, theme::rgb(0x7f9db9)),
+            StrokeKind::Inside,
+        );
+        self.grid(ui, painter, grid);
         let scroll = Rect::from_min_max(
             Pos2::new(grid.right() + 2.0, grid.top()),
             Pos2::new(grid.right() + 18.0, grid.bottom()),
         );
-        self.scrollbar(ui, &p, scroll);
+        self.scrollbar(ui, painter, scroll);
+        grid
+    }
 
-        // ---- `Characters to copy:` -------------------------------------------
-        let copy_label_y = grid.bottom() + 12.0;
-        p.text(
-            Pos2::new(inner.left(), copy_label_y),
+    /// Draws the `Characters to copy:` field and the Select/Copy buttons.
+    fn draw_copy_row(&mut self, ui: &mut Ui, painter: &egui::Painter, inner: Rect, grid: Rect) {
+        let label_y = grid.bottom() + 12.0;
+        painter.text(
+            Pos2::new(inner.left(), label_y),
             Align2::LEFT_TOP,
             "Characters to copy:",
             FontId::proportional(11.0),
             Color32::BLACK,
         );
         let field = Rect::from_min_size(
-            Pos2::new(inner.left(), copy_label_y + 16.0),
+            Pos2::new(inner.left(), label_y + 16.0),
             Vec2::new(inner.width() - 96.0, 22.0),
         );
-        p.rect_filled(field, 0.0, Color32::WHITE);
-        p.rect_stroke(field, 0.0, Stroke::new(1.0, theme::rgb(0x7f9db9)), StrokeKind::Inside);
-        p.text(
+        painter.rect_filled(field, 0.0, Color32::WHITE);
+        painter.rect_stroke(
+            field,
+            0.0,
+            Stroke::new(1.0, theme::rgb(0x7f9db9)),
+            StrokeKind::Inside,
+        );
+        painter.text(
             Pos2::new(field.left() + 4.0, field.center().y),
             Align2::LEFT_CENTER,
             &self.to_copy,
@@ -136,42 +175,46 @@ impl XpApp for CharMap {
             Color32::BLACK,
         );
 
-        // **Select** and **Copy**.
         let select = Rect::from_min_size(
-            Pos2::new(inner.right() - 88.0, copy_label_y + 16.0),
+            Pos2::new(inner.right() - 88.0, label_y + 16.0),
             Vec2::new(88.0, 22.0),
         );
         if winbutton(ui, "cm-select", select, "Select", true) {
-            if let Some(ch) = char::from_u32(self.selected) {
-                if !ch.is_control() {
-                    self.to_copy.push(ch);
-                }
-            }
+            self.append_selected();
         }
         let copy = Rect::from_min_size(
             Pos2::new(inner.right() - 88.0, select.bottom() + 6.0),
             Vec2::new(88.0, 22.0),
         );
         if winbutton(ui, "cm-copy", copy, "Copy", true) {
-            // There is no system clipboard here: say it instead of pretending.
-            self.note = Some(
-                "WineXP has no system clipboard; the characters stay in \"Characters to copy:\"."
-                    .to_owned(),
-            );
+            self.note = Some(NOTE_NO_CLIPBOARD.to_owned());
         }
+    }
 
-        // ---- the status bar --------------------------------------------------
+    /// Appends the selected code point to the copy field when it is printable.
+    fn append_selected(&mut self) {
+        let Some(ch) = char::from_u32(self.selected) else {
+            return;
+        };
+        if ch.is_control() {
+            return;
+        }
+        self.to_copy.push(ch);
+    }
+
+    /// Draws the bottom status bar: the last note, else the glyph's name.
+    fn draw_status(&self, painter: &egui::Painter, inner: Rect) {
         let bar = Rect::from_min_max(
             Pos2::new(inner.left(), inner.bottom() - 18.0),
             Pos2::new(inner.right(), inner.bottom()),
         );
-        p.rect_filled(bar, 0.0, theme::rgb(0xf0f0ea));
-        theme::bevel(&p, bar, Color32::WHITE, theme::rgb(0x919b9c));
+        painter.rect_filled(bar, 0.0, theme::rgb(0xf0f0ea));
+        theme::bevel(painter, bar, Color32::WHITE, theme::rgb(0x919b9c));
         let status = match &self.note {
             Some(note) => note.clone(),
             None => describe(self.selected),
         };
-        p.text(
+        painter.text(
             Pos2::new(bar.left() + 5.0, bar.center().y),
             Align2::LEFT_CENTER,
             status,
@@ -196,6 +239,7 @@ impl CharMap {
         out
     }
 
+    /// Draws every visible glyph cell and takes the click that selects one.
     fn grid(&mut self, ui: &mut Ui, p: &egui::Painter, grid: Rect) {
         let cells = self.page();
         for (index, cp) in cells.iter().enumerate() {
@@ -239,7 +283,7 @@ impl CharMap {
                     Align2::CENTER_CENTER,
                     ch.to_string(),
                     self.sample_font(14.0),
-                    if selected { Color32::WHITE } else { Color32::BLACK },
+                    glyph_color(selected),
                 );
                 // The code point, as the applet labels small cells.
                 p.text(
@@ -247,7 +291,7 @@ impl CharMap {
                     Align2::LEFT_BOTTOM,
                     format!("{cp:04X}"),
                     FontId::proportional(7.0),
-                    if selected { theme::rgb(0xe0ecff) } else { theme::rgb(0x909090) },
+                    code_point_color(selected),
                 );
             }
             if resp.clicked() {
@@ -269,14 +313,24 @@ impl CharMap {
         p.rect_filled(track, 0.0, theme::rgb(0xf0f0ea));
         let arrow = Rect::from_min_size(track.min, Vec2::new(track.width(), 14.0));
         theme::vgrad(p, arrow, theme::rgb(0xfdfcfb), theme::rgb(0xdedfd7));
-        p.rect_stroke(arrow, 0.0, Stroke::new(1.0, theme::rgb(0x8eaac0)), StrokeKind::Inside);
+        p.rect_stroke(
+            arrow,
+            0.0,
+            Stroke::new(1.0, theme::rgb(0x8eaac0)),
+            StrokeKind::Inside,
+        );
         triangle(p, arrow.center(), true, Color32::BLACK);
         let down = Rect::from_min_size(
             Pos2::new(track.left(), track.bottom() - 14.0),
             Vec2::new(track.width(), 14.0),
         );
         theme::vgrad(p, down, theme::rgb(0xfdfcfb), theme::rgb(0xdedfd7));
-        p.rect_stroke(down, 0.0, Stroke::new(1.0, theme::rgb(0x8eaac0)), StrokeKind::Inside);
+        p.rect_stroke(
+            down,
+            0.0,
+            Stroke::new(1.0, theme::rgb(0x8eaac0)),
+            StrokeKind::Inside,
+        );
         triangle(p, down.center(), false, Color32::BLACK);
 
         // The thumb sits at the start of the range.
@@ -285,12 +339,24 @@ impl CharMap {
             Vec2::new(track.width() - 2.0, 34.0),
         );
         theme::vgrad(p, thumb, theme::rgb(0xfdfcfb), theme::rgb(0xc9d6e8));
-        p.rect_stroke(thumb, 0.0, Stroke::new(1.0, theme::rgb(0x8eaac0)), StrokeKind::Inside);
+        p.rect_stroke(
+            thumb,
+            0.0,
+            Stroke::new(1.0, theme::rgb(0x8eaac0)),
+            StrokeKind::Inside,
+        );
 
-        if ui.interact(arrow, Id::new("cm-page-up"), Sense::click()).clicked() && self.page_start > 0x0021 {
+        if ui
+            .interact(arrow, Id::new("cm-page-up"), Sense::click())
+            .clicked()
+            && self.page_start > 0x0021
+        {
             self.page_start = self.page_start.saturating_sub(PAGE as u32).max(0x0020);
         }
-        if ui.interact(down, Id::new("cm-page-down"), Sense::click()).clicked() {
+        if ui
+            .interact(down, Id::new("cm-page-down"), Sense::click())
+            .clicked()
+        {
             self.page_start += PAGE as u32;
         }
     }
@@ -306,8 +372,26 @@ fn printable(cp: u32) -> bool {
         0x00..=0x1f | 0x7f..=0x9f => false,
         0xfdd0..=0xfdef | 0xfffe | 0xffff => false,
         // Surrogates and the private-use areas have no glyph to draw.
-        0xd800..=0xdfff | 0xe000..=0xf8ff => false,
+        0xd800..=0xf8ff => false,
         _ => char::from_u32(cp).is_some_and(|ch| !ch.is_control()),
+    }
+}
+
+/// The glyph colour for a selected cell, white on XP's selection blue.
+fn glyph_color(selected: bool) -> Color32 {
+    if selected {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+/// The code-point label colour, pale on the selection and grey otherwise.
+fn code_point_color(selected: bool) -> Color32 {
+    if selected {
+        theme::rgb(0xe0ecff)
+    } else {
+        theme::rgb(0x909090)
     }
 }
 
@@ -427,18 +511,41 @@ fn name(cp: u32) -> Option<&'static str> {
 
 /// A classic XP push button.
 fn winbutton(ui: &mut Ui, id: &str, rect: Rect, label: &str, enabled: bool) -> bool {
-    let resp = ui.interact(rect, Id::new(id), if enabled { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(
+        rect,
+        Id::new(id),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let hovered = enabled && resp.hovered();
     theme::vgrad(
         ui.painter(),
         rect,
-        if hovered { theme::rgb(0xfdf5e8) } else { theme::rgb(0xf7f7f4) },
-        if hovered { theme::rgb(0xf6cf9c) } else { theme::rgb(0xdedfd7) },
+        if hovered {
+            theme::rgb(0xfdf5e8)
+        } else {
+            theme::rgb(0xf7f7f4)
+        },
+        if hovered {
+            theme::rgb(0xf6cf9c)
+        } else {
+            theme::rgb(0xdedfd7)
+        },
     );
     ui.painter().rect_stroke(
         rect,
         3.0,
-        Stroke::new(1.0, if enabled { theme::rgb(0x003c74) } else { theme::rgb(0x9a9a90) }),
+        Stroke::new(
+            1.0,
+            if enabled {
+                theme::rgb(0x003c74)
+            } else {
+                theme::rgb(0x9a9a90)
+            },
+        ),
         StrokeKind::Inside,
     );
     let color = if !enabled {
@@ -448,7 +555,13 @@ fn winbutton(ui: &mut Ui, id: &str, rect: Rect, label: &str, enabled: bool) -> b
     } else {
         Color32::BLACK
     };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, fonts::bold(11.0), color);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        fonts::bold(11.0),
+        color,
+    );
     enabled && resp.clicked()
 }
 
@@ -456,7 +569,12 @@ fn winbutton(ui: &mut Ui, id: &str, rect: Rect, label: &str, enabled: bool) -> b
 fn combobox(ui: &mut Ui, id: &str, rect: Rect, text: &str) -> bool {
     let resp = ui.interact(rect, Id::new(id), Sense::click());
     ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, theme::rgb(0x7f9db9)), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, theme::rgb(0x7f9db9)),
+        StrokeKind::Inside,
+    );
     ui.painter().text(
         Pos2::new(rect.left() + 4.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -468,8 +586,18 @@ fn combobox(ui: &mut Ui, id: &str, rect: Rect, text: &str) -> bool {
         Pos2::new(rect.right() - 16.0, rect.top() + 1.0),
         Vec2::new(15.0, rect.height() - 2.0),
     );
-    theme::vgrad(ui.painter(), arrow, theme::rgb(0xfdfcfb), theme::rgb(0xdedfd7));
-    ui.painter().rect_stroke(arrow, 0.0, Stroke::new(1.0, theme::rgb(0x8eaac0)), StrokeKind::Inside);
+    theme::vgrad(
+        ui.painter(),
+        arrow,
+        theme::rgb(0xfdfcfb),
+        theme::rgb(0xdedfd7),
+    );
+    ui.painter().rect_stroke(
+        arrow,
+        0.0,
+        Stroke::new(1.0, theme::rgb(0x8eaac0)),
+        StrokeKind::Inside,
+    );
     triangle(ui.painter(), arrow.center(), false, Color32::BLACK);
     resp.clicked()
 }

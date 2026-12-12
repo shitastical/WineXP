@@ -1,0 +1,12 @@
+# rustfmt configuration for WineXP.
+#
+# The project reads like prose: one idea per line, comfortably under 100
+# columns, no dense one-liners. Keep this file in sync with docs/STYLE.md.
+edition = "2021"
+max_width = 100
+
+# Keep argument lists and struct literals vertical once they stop fitting:
+# horizontal-but-cramped code is what the style guide forbids.
+use_small_heuristics = "Default"
+fn_params_layout = "Tall"
+newline_style = "Unix"

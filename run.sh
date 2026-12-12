@@ -85,6 +85,24 @@ header() {
 require_binary() {
   if [[ ! -x "$(binary)" ]]; then fail "No $PROFILE build found. Choose Build or remove --no-build."; return 1; fi
 }
+# Bundled SwiftShader drivers from third-party Electron/AppImage packages get
+# registered as user Vulkan ICDs (~/.config and ~/.local/share vulkan/icd.d)
+# and can SIGSEGV any Vulkan application while it enumerates devices, before
+# WineXP even shows a window. Disable those manifests (reversible .disabled
+# backup); real GPU drivers from /usr/share/vulkan/icd.d are untouched.
+scrub_broken_icds() {
+  local dir icd
+  for dir in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/.local/share"; do
+    [[ -d "$dir/vulkan/icd.d" ]] || continue
+    for icd in "$dir"/vulkan/icd.d/*.json; do
+      [[ -f "$icd" ]] || continue
+      grep -q 'libvk_swiftshader.so' "$icd" 2>/dev/null || continue
+      mv -- "$icd" "$icd.disabled" 2>/dev/null \
+        && warn "Disabled broken Vulkan software-driver manifest: $icd.disabled" \
+        || warn "Could not disable broken Vulkan manifest: $icd"
+    done
+  done
+}
 build() {
   command -v cargo >/dev/null 2>&1 || { fail 'Rust/Cargo is missing. Install a Rust toolchain or use a prebuilt WineXP AppImage.'; return 1; }
   mkdir -p "$STATE_DIR"
@@ -184,6 +202,7 @@ trap cleanup EXIT
 trap interrupt INT TERM
 launch() {
   require_binary || return
+  scrub_broken_icds
   if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
     fail 'No graphical display available. Run --doctor for details.'; return 1
   fi

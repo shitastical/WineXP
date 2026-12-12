@@ -1,0 +1,19 @@
+# Clippy thresholds for WineXP.
+#
+# These encode the numeric shape rules in docs/STYLE.md: a function should fit
+# on a screen (~60 lines), should read linearly, and should take few arguments.
+#
+# Only `too-many-arguments-threshold` is read by the default build: its lint
+# lives in the `clippy::complexity` group, which `cargo clippy` enables. The
+# other two thresholds feed lints that clippy leaves off (`too_many_lines` is
+# `pedantic`, `cognitive_complexity` is `nursery`), so they are reviewed rather
+# than gated. To measure them:
+#
+#   cargo clippy --all-targets -- -W clippy::too_many_lines
+#   cargo clippy --all-targets -- -W clippy::cognitive_complexity
+#
+# Do not raise a threshold to make a finding disappear; split the function.
+
+too-many-lines-threshold = 60
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 6

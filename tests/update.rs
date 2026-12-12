@@ -31,7 +31,10 @@ struct Sandbox {
 /// moved between tests from run to run.
 fn temp_root(tag: &str) -> PathBuf {
     let preferred = PathBuf::from("/tmp");
-    let probe = preferred.join(format!(".winexp-update-it-probe-{tag}-{}", std::process::id()));
+    let probe = preferred.join(format!(
+        ".winexp-update-it-probe-{tag}-{}",
+        std::process::id()
+    ));
     if std::fs::write(&probe, b"probe").is_ok() {
         let _ = std::fs::remove_file(&probe);
         return preferred;
@@ -72,16 +75,13 @@ impl Sandbox {
                 Ok(output) => return output,
                 Err(error) => {
                     let busy = error.raw_os_error() == Some(libc_etxtbsy());
-                    assert!(
-                        busy || attempt == 49,
-                        "the sandboxed build runs: {error}"
-                    );
+                    assert!(busy || attempt == 49, "the sandboxed build runs: {error}");
                     last = Some(error);
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             }
         }
-        panic!("the sandboxed build runs: {}", last.expect("a spawn error").to_string());
+        panic!("the sandboxed build runs: {}", last.expect("a spawn error"));
     }
 
     /// Writes an artifact plus a manifest for it and returns the manifest path.
@@ -150,7 +150,10 @@ fn semver(text: &str) -> String {
 }
 
 fn sha256(path: &Path) -> String {
-    let output = Command::new("sha256sum").arg(path).output().expect("sha256sum runs");
+    let output = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .expect("sha256sum runs");
     String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .next()
@@ -161,7 +164,11 @@ fn sha256(path: &Path) -> String {
 /// A stand-in for a downloaded build: it answers `--version` like the real one.
 fn fake_build(dir: &Path, name: &str, version: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo {version}; fi\n")).unwrap();
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo {version}; fi\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -183,16 +190,33 @@ fn a_newer_build_is_staged_verified_and_applied() {
     // Staging must not touch the installed build yet.
     let before = std::fs::read(&sandbox.app).unwrap();
     let staged = sandbox.run(&["--stage-update", &format!("file://{}", manifest.display())]);
-    assert!(staged.status.success(), "staging failed: {}", stderr(&staged));
-    assert_eq!(std::fs::read(&sandbox.app).unwrap(), before, "the installed build must be untouched");
-    assert_eq!(sandbox.pending().map(|p| p["version"].clone()), Some(serde_json::json!("9.9.9")));
+    assert!(
+        staged.status.success(),
+        "staging failed: {}",
+        stderr(&staged)
+    );
+    assert_eq!(
+        std::fs::read(&sandbox.app).unwrap(),
+        before,
+        "the installed build must be untouched"
+    );
+    assert_eq!(
+        sandbox.pending().map(|p| p["version"].clone()),
+        Some(serde_json::json!("9.9.9"))
+    );
 
     // Applying performs the swap, keeping a backup of the old build.
     let applied = sandbox.run(&["--apply-update"]);
-    assert!(applied.status.success(), "apply failed: {}", stderr(&applied));
+    assert!(
+        applied.status.success(),
+        "apply failed: {}",
+        stderr(&applied)
+    );
     assert_eq!(sandbox.version_of(&sandbox.app), "9.9.9");
     assert!(sandbox.pending().is_none(), "the pending marker is cleared");
-    let backups = std::fs::read_dir(sandbox.updates.join("backups")).unwrap().count();
+    let backups = std::fs::read_dir(sandbox.updates.join("backups"))
+        .unwrap()
+        .count();
     assert_eq!(backups, 1, "the replaced build is backed up");
 }
 
@@ -206,8 +230,16 @@ fn an_older_or_equal_version_is_refused() {
 
     for manifest in [&older, &equal] {
         let output = sandbox.run(&["--check-update", &format!("file://{}", manifest.display())]);
-        assert!(!output.status.success(), "{} must be refused", manifest.display());
-        assert!(stderr(&output).contains("not newer"), "unhelpful refusal: {}", stderr(&output));
+        assert!(
+            !output.status.success(),
+            "{} must be refused",
+            manifest.display()
+        );
+        assert!(
+            stderr(&output).contains("not newer"),
+            "unhelpful refusal: {}",
+            stderr(&output)
+        );
     }
 
     // …and staging it is refused too, leaving no pending marker behind.
@@ -217,7 +249,11 @@ fn an_older_or_equal_version_is_refused() {
 
     // The installed build is still the one that runs.
     assert_eq!(semver(&sandbox.version_of(&sandbox.app)), semver(installed));
-    assert!(sandbox.updates().exists(), "{} must be the update dir", sandbox.root().display());
+    assert!(
+        sandbox.updates().exists(),
+        "{} must be the update dir",
+        sandbox.root().display()
+    );
 }
 
 #[test]
@@ -228,9 +264,19 @@ fn an_artifact_that_does_not_match_its_checksum_is_refused() {
 
     let output = sandbox.run(&["--stage-update", &format!("file://{}", manifest.display())]);
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("integrity"), "expected an integrity refusal: {}", stderr(&output));
-    assert!(sandbox.pending().is_none(), "nothing may be staged from a bad artifact");
-    assert_eq!(semver(&sandbox.version_of(&sandbox.app)), semver(env!("CARGO_PKG_VERSION")));
+    assert!(
+        stderr(&output).contains("integrity"),
+        "expected an integrity refusal: {}",
+        stderr(&output)
+    );
+    assert!(
+        sandbox.pending().is_none(),
+        "nothing may be staged from a bad artifact"
+    );
+    assert_eq!(
+        semver(&sandbox.version_of(&sandbox.app)),
+        semver(env!("CARGO_PKG_VERSION"))
+    );
     // The printed version is the human one, and it still normalises to the semver
     // the updater compares with.
     assert!(sandbox.version_of(&sandbox.app).contains("pre-alpha"));
@@ -241,7 +287,11 @@ fn an_insecure_source_is_refused() {
     let sandbox = Sandbox::new("insecure");
     let output = sandbox.run(&["--check-update", "http://example.com/manifest.json"]);
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("insecure"), "expected an insecure-source refusal: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("insecure"),
+        "expected an insecure-source refusal: {}",
+        stderr(&output)
+    );
 }
 
 #[test]
@@ -254,13 +304,28 @@ fn a_build_that_fails_its_self_check_is_never_installed() {
     let manifest = sandbox.manifest("9.9.9", &artifact, None);
 
     let staged = sandbox.run(&["--stage-update", &format!("file://{}", manifest.display())]);
-    assert!(staged.status.success(), "it stages, because the bytes do match: {}", stderr(&staged));
+    assert!(
+        staged.status.success(),
+        "it stages, because the bytes do match: {}",
+        stderr(&staged)
+    );
 
     let before = std::fs::read(&sandbox.app).unwrap();
     let applied = sandbox.run(&["--apply-update"]);
-    assert!(!applied.status.success(), "a build that cannot report its version must not install");
-    assert!(stderr(&applied).contains("self-check"), "expected a self-check failure: {}", stderr(&applied));
-    assert_eq!(std::fs::read(&sandbox.app).unwrap(), before, "the installed build must survive");
+    assert!(
+        !applied.status.success(),
+        "a build that cannot report its version must not install"
+    );
+    assert!(
+        stderr(&applied).contains("self-check"),
+        "expected a self-check failure: {}",
+        stderr(&applied)
+    );
+    assert_eq!(
+        std::fs::read(&sandbox.app).unwrap(),
+        before,
+        "the installed build must survive"
+    );
     assert!(sandbox.pending().is_none());
 }
 
@@ -274,11 +339,22 @@ fn rollback_restores_the_previous_build() {
     let previous_bytes = std::fs::read(&previous).unwrap();
 
     let output = sandbox.run(&["--rollback"]);
-    assert!(output.status.success(), "rollback failed: {}", stderr(&output));
-    assert_eq!(std::fs::read(&sandbox.app).unwrap(), previous_bytes, "the backup was restored");
+    assert!(
+        output.status.success(),
+        "rollback failed: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        std::fs::read(&sandbox.app).unwrap(),
+        previous_bytes,
+        "the backup was restored"
+    );
     // The build it replaced is itself kept, so a rollback stays undoable.
     let kept = backups.join(format!("winxp-{}", env!("CARGO_PKG_VERSION")));
-    assert!(kept.exists(), "the replaced build is kept for a second rollback");
+    assert!(
+        kept.exists(),
+        "the replaced build is kept for a second rollback"
+    );
 }
 
 #[test]
@@ -287,6 +363,9 @@ fn update_status_reports_the_installed_version() {
     let output = sandbox.run(&["--update-status"]);
     assert!(output.status.success());
     let status: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-    assert_eq!(status["installed"], serde_json::json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        status["installed"],
+        serde_json::json!(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(status["pending"], serde_json::Value::Null);
 }

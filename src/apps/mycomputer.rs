@@ -5,19 +5,31 @@
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::apps::{AppCtx, XpApp};
-use crate::assets::Assets;
-use crate::fonts;
-use crate::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
-use crate::theme;
+use crate::ui::assets::Assets;
+use crate::ui::fonts;
+use crate::ui::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
+use crate::ui::theme;
 
-// Layout metrics from the original CSS.
+/// Height of the toolbar band, from the reference CSS.
 const TOOLBAR_H: f32 = 24.0;
+/// Height of the function bar band.
 const FUNCTION_BAR_H: f32 = 36.0;
+/// Height of the address bar band.
 const ADDRESS_BAR_H: f32 = 22.0;
+/// Width of the blue task column on the left of the body.
 const LEFT_COL_W: f32 = 180.0;
 
+/// My Computer: the drive listing with its toolbar, task column, and the
+/// selectable device cards on the right.
+///
+/// # Invariants
+///
+/// `selected` indexes [`SELECTABLE`] in the same order the cards are drawn, so
+/// the Details card and the highlighted caption cannot disagree.
 pub struct MyComputer {
+    /// Open dropdown state shared by the menu bar.
     dropdown: DropdownState,
+    /// The menu-bar contents, built once at construction.
     menus: Vec<DropdownMenu>,
     /// Index into [`SELECTABLE`] of the item whose details are shown, or `None`
     /// (which shows the "My Computer" system folder).
@@ -25,6 +37,8 @@ pub struct MyComputer {
 }
 
 impl Default for MyComputer {
+    /// Creates the window with no card selected, so Details describes the
+    /// "My Computer" system folder.
     fn default() -> Self {
         Self {
             dropdown: DropdownState::default(),
@@ -35,6 +49,8 @@ impl Default for MyComputer {
 }
 
 impl XpApp for MyComputer {
+    /// Draws the whole window: menu and logo band, function bar, address bar,
+    /// then the body with its task column and device cards.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         let area = ctx.content_rect;
 
@@ -55,10 +71,7 @@ impl XpApp for MyComputer {
             Pos2::new(area.left(), function.bottom()),
             Vec2::new(area.width(), ADDRESS_BAR_H),
         );
-        let content = Rect::from_min_max(
-            Pos2::new(area.left(), address.bottom()),
-            area.max,
-        );
+        let content = Rect::from_min_max(Pos2::new(area.left(), address.bottom()), area.max);
 
         // --- toolbar: menu bar (drawn at the content top-left) + windows logo.
         let clicked = menu::menu_bar(ui, ctx.assets, &mut self.dropdown, &self.menus, 23.0);
@@ -80,6 +93,10 @@ impl XpApp for MyComputer {
     }
 }
 
+/// Paints the Windows logo pinned to the toolbar's right edge.
+///
+/// The logo keeps its aspect ratio and is anchored right, matching the
+/// reference's floated `.com__toolbar img`.
 fn draw_windows_logo(ui: &Ui, assets: &mut Assets, toolbar: Rect) {
     let size = assets
         .size(ui.ctx(), "windowsIcons/windows.png")
@@ -106,17 +123,30 @@ fn draw_windows_logo(ui: &Ui, assets: &mut Assets, toolbar: Rect) {
     );
 }
 
+/// One function-bar button, transcribed from the reference markup.
 struct FnButton {
+    /// Atlas key for the icon.
     icon: &'static str,
+    /// Width reserved for the icon; 30 px icons fill the bar height.
     icon_w: f32,
+    /// Gap before the icon.
     margin_left: f32,
+    /// Gap between the icon and the caption.
     margin_right: f32,
+    /// Caption drawn after the icon; empty for icon-only buttons.
     text: &'static str,
+    /// Whether the button carries a drop-down chevron.
     arrow: bool,
+    /// Whether the button is greyed out.
     disabled: bool,
+    /// Whether a separator follows this button.
     separator_after: bool,
 }
 
+/// Draws the Back/Forward/Up/Search/Folders bar.
+///
+/// Only the hover cue responds to the pointer: this port has nowhere to
+/// navigate from My Computer, which matches the reference build.
 fn draw_function_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
     // border-bottom: 1px rgba(0,0,0,.1)
     ui.painter().line_segment(
@@ -125,12 +155,66 @@ fn draw_function_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
     );
 
     let buttons = [
-        FnButton { icon: "windowsIcons/back.png", icon_w: 30.0, margin_left: 0.0, margin_right: 0.0, text: "Back", arrow: true, disabled: true, separator_after: false },
-        FnButton { icon: "windowsIcons/forward.png", icon_w: 30.0, margin_left: 0.0, margin_right: 0.0, text: "", arrow: true, disabled: true, separator_after: false },
-        FnButton { icon: "windowsIcons/up.png", icon_w: 22.0, margin_left: 1.0, margin_right: 4.0, text: "", arrow: false, disabled: false, separator_after: true },
-        FnButton { icon: "windowsIcons/299(32x32).png", icon_w: 22.0, margin_left: 1.0, margin_right: 4.0, text: "Search", arrow: false, disabled: false, separator_after: false },
-        FnButton { icon: "windowsIcons/337(32x32).png", icon_w: 22.0, margin_left: 1.0, margin_right: 4.0, text: "Folders", arrow: false, disabled: false, separator_after: true },
-        FnButton { icon: "windowsIcons/358(32x32).png", icon_w: 22.0, margin_left: 2.0, margin_right: 1.0, text: "", arrow: true, disabled: false, separator_after: false },
+        FnButton {
+            icon: "windowsIcons/back.png",
+            icon_w: 30.0,
+            margin_left: 0.0,
+            margin_right: 0.0,
+            text: "Back",
+            arrow: true,
+            disabled: true,
+            separator_after: false,
+        },
+        FnButton {
+            icon: "windowsIcons/forward.png",
+            icon_w: 30.0,
+            margin_left: 0.0,
+            margin_right: 0.0,
+            text: "",
+            arrow: true,
+            disabled: true,
+            separator_after: false,
+        },
+        FnButton {
+            icon: "windowsIcons/up.png",
+            icon_w: 22.0,
+            margin_left: 1.0,
+            margin_right: 4.0,
+            text: "",
+            arrow: false,
+            disabled: false,
+            separator_after: true,
+        },
+        FnButton {
+            icon: "windowsIcons/299(32x32).png",
+            icon_w: 22.0,
+            margin_left: 1.0,
+            margin_right: 4.0,
+            text: "Search",
+            arrow: false,
+            disabled: false,
+            separator_after: false,
+        },
+        FnButton {
+            icon: "windowsIcons/337(32x32).png",
+            icon_w: 22.0,
+            margin_left: 1.0,
+            margin_right: 4.0,
+            text: "Folders",
+            arrow: false,
+            disabled: false,
+            separator_after: true,
+        },
+        FnButton {
+            icon: "windowsIcons/358(32x32).png",
+            icon_w: 22.0,
+            margin_left: 2.0,
+            margin_right: 1.0,
+            text: "",
+            arrow: true,
+            disabled: false,
+            separator_after: false,
+        },
     ];
 
     let font = FontId::proportional(11.0);
@@ -188,7 +272,11 @@ fn draw_function_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
             tx += text_w;
         }
         if button.arrow {
-            draw_down_arrow(ui.painter(), Pos2::new(tx + 4.0, rect.center().y + 2.0), Color32::BLACK);
+            draw_down_arrow(
+                ui.painter(),
+                Pos2::new(tx + 4.0, rect.center().y + 2.0),
+                Color32::BLACK,
+            );
         }
         x += width;
 
@@ -204,6 +292,7 @@ fn draw_function_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
     }
 }
 
+/// Draws the address band with its fixed "My Computer" field and Go button.
 fn draw_address_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
     // border-top: 1px rgba(255,255,255,.7); box-shadow: inset 0 -2px 3px -1px #b0b0b0
     ui.painter().line_segment(
@@ -214,7 +303,12 @@ fn draw_address_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
         Pos2::new(bar.left(), bar.bottom() - 2.0),
         Pos2::new(bar.right(), bar.bottom()),
     );
-    theme::vgrad(ui.painter(), shadow, theme::rgb(0xb0b0b0), Color32::TRANSPARENT);
+    theme::vgrad(
+        ui.painter(),
+        shadow,
+        theme::rgb(0xb0b0b0),
+        Color32::TRANSPARENT,
+    );
 
     let font = FontId::proportional(11.0);
     let inner = Rect::from_min_max(
@@ -242,7 +336,10 @@ fn draw_address_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
     assets.image_fit(
         ui.painter(),
         "windowsIcons/290.png",
-        Rect::from_center_size(Pos2::new(go.left() + 5.0 + 8.0, go.center().y), Vec2::splat(16.0)),
+        Rect::from_center_size(
+            Pos2::new(go.left() + 5.0 + 8.0, go.center().y),
+            Vec2::splat(16.0),
+        ),
     );
     ui.painter().text(
         Pos2::new(go.left() + 5.0 + 16.0 + 3.0, go.center().y),
@@ -267,7 +364,10 @@ fn draw_address_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
     assets.image_fit(
         ui.painter(),
         "windowsIcons/676(16x16).png",
-        Rect::from_min_size(Pos2::new(box_rect.left() + 1.0, box_rect.center().y - 7.0), Vec2::splat(14.0)),
+        Rect::from_min_size(
+            Pos2::new(box_rect.left() + 1.0, box_rect.center().y - 7.0),
+            Vec2::splat(14.0),
+        ),
     );
     ui.painter().text(
         Pos2::new(box_rect.left() + 16.0, box_rect.center().y),
@@ -279,10 +379,19 @@ fn draw_address_bar(ui: &mut Ui, assets: &mut Assets, bar: Rect) {
     assets.image_fit(
         ui.painter(),
         "windowsIcons/dropdown.png",
-        Rect::from_min_size(Pos2::new(box_rect.right() - 16.0, box_rect.center().y - 7.5), Vec2::splat(15.0)),
+        Rect::from_min_size(
+            Pos2::new(box_rect.right() - 16.0, box_rect.center().y - 7.5),
+            Vec2::splat(15.0),
+        ),
     );
 }
 
+/// Draws the body: the blue task column with its three cards, and the device
+/// cards on the right.
+///
+/// # Arguments
+///
+/// * `selected` - updated when the user clicks a device card.
 fn draw_content(ui: &mut Ui, assets: &mut Assets, content: Rect, selected: &mut Option<usize>) {
     // border: 1px rgba(0,0,0,.4), border-top-width: 0; background: #f1f1f1
     ui.painter().rect_filled(content, 0.0, theme::rgb(0xf1f1f1));
@@ -298,7 +407,12 @@ fn draw_content(ui: &mut Ui, assets: &mut Assets, content: Rect, selected: &mut 
         Pos2::new(content.left() + 1.0, content.top() + 1.0),
         Vec2::new(LEFT_COL_W, content.height() - 2.0),
     );
-    theme::vgrad(ui.painter(), left, theme::rgb(0x748aff), theme::rgb(0x4057d3));
+    theme::vgrad(
+        ui.painter(),
+        left,
+        theme::rgb(0x748aff),
+        theme::rgb(0x4057d3),
+    );
 
     let mut y = left.top() + 10.0;
     let card_x = left.left() + 10.0;
@@ -307,9 +421,11 @@ fn draw_content(ui: &mut Ui, assets: &mut Assets, content: Rect, selected: &mut 
     y = draw_left_card(
         ui,
         assets,
-        card_x,
-        y,
-        card_w,
+        CardBox {
+            x: card_x,
+            y,
+            width: card_w,
+        },
         "System Tasks",
         &[
             ("windowsIcons/view-info.ico", "View system information"),
@@ -320,9 +436,11 @@ fn draw_content(ui: &mut Ui, assets: &mut Assets, content: Rect, selected: &mut 
     y = draw_left_card(
         ui,
         assets,
-        card_x,
-        y,
-        card_w,
+        CardBox {
+            x: card_x,
+            y,
+            width: card_w,
+        },
         "Other Places",
         &[
             ("windowsIcons/693(16x16).png", "My Network Places"),
@@ -336,7 +454,17 @@ fn draw_content(ui: &mut Ui, assets: &mut Assets, content: Rect, selected: &mut 
     // describes the selected item, or the "My Computer" system folder when
     // nothing is selected.
     let details = details_rows(*selected);
-    let _ = draw_left_card(ui, assets, card_x, y, card_w, "Details", &details);
+    let _ = draw_left_card(
+        ui,
+        assets,
+        CardBox {
+            x: card_x,
+            y,
+            width: card_w,
+        },
+        "Details",
+        &details,
+    );
 
     // Right column.
     let right = Rect::from_min_max(
@@ -353,60 +481,101 @@ fn draw_content(ui: &mut Ui, assets: &mut Assets, content: Rect, selected: &mut 
     ry = draw_right_card(
         ui,
         assets,
-        rx,
-        ry,
+        CardOrigin { x: rx, y: ry },
         "Files Stored on This Computer",
         &[
             ("windowsIcons/318(48x48).png", "Shared Documents"),
             ("windowsIcons/318(48x48).png", "User's Documents"),
         ],
-        selected,
-        &mut base,
+        Selection {
+            selected: &mut *selected,
+            base: &mut base,
+        },
     );
     ry = draw_right_card(
         ui,
         assets,
-        rx,
-        ry,
+        CardOrigin { x: rx, y: ry },
         "Hard Disk Drives",
         &[("windowsIcons/334(48x48).png", "Local Disk (C:)")],
-        selected,
-        &mut base,
+        Selection {
+            selected: &mut *selected,
+            base: &mut base,
+        },
     );
     ry = draw_right_card(
         ui,
         assets,
-        rx,
-        ry,
+        CardOrigin { x: rx, y: ry },
         "Devices with Removable Storage",
         &[("windowsIcons/111(48x48).png", "CD Drive (D:)")],
-        selected,
-        &mut base,
+        Selection {
+            selected: &mut *selected,
+            base: &mut base,
+        },
     );
     // "About Me :)" used an external avatar for its second row; only the
     // bundled GitHub logo row is reproduced.
     let _ = draw_right_card(
         ui,
         assets,
-        rx,
-        ry,
+        CardOrigin { x: rx, y: ry },
         "About Me :)",
         &[("github-logo.png", "Github")],
-        selected,
-        &mut base,
+        Selection {
+            selected: &mut *selected,
+            base: &mut base,
+        },
     );
+}
+
+/// Where a left-column card is drawn: its left edge, top edge, and width.
+///
+/// Exists so the card painter takes its placement as one value rather than
+/// threading three loose floats through every call.
+#[derive(Clone, Copy)]
+struct CardBox {
+    /// Left edge of the card, in points.
+    x: f32,
+    /// Top edge of the card, in points.
+    y: f32,
+    /// Full width of the card, in points.
+    width: f32,
+}
+
+/// Where a right-column card starts: its left and top edge.
+///
+/// Kept separate from [`CardBox`] because the right column takes no width: its
+/// header rule and item tiles are absolutely sized by the XP panel itself.
+#[derive(Clone, Copy)]
+struct CardOrigin {
+    /// Left edge of the card, in points.
+    x: f32,
+    /// Top edge of the card, in points.
+    y: f32,
+}
+
+/// The right column's selection state, owned by the caller.
+///
+/// Exists because the column is drawn card by card: `base` is the index the
+/// next card's first item takes, and `selected` is the single highlighted item
+/// across the whole column.
+struct Selection<'a> {
+    /// Index of the selected item across the column, if any.
+    selected: &'a mut Option<usize>,
+    /// Index the next card's first item takes.
+    base: &'a mut usize,
 }
 
 /// Draws one left-column card and returns the y for the next card.
 fn draw_left_card(
     ui: &mut Ui,
     assets: &mut Assets,
-    x: f32,
-    y: f32,
-    width: f32,
+    card_box: CardBox,
     title: &str,
     rows: &[(&'static str, &str)],
 ) -> f32 {
+    let CardBox { x, y, width } = card_box;
     let header_h = 23.0;
     let row_h = 16.0;
     let body_h = 5.0 + rows.len() as f32 * row_h + 5.0;
@@ -434,7 +603,10 @@ fn draw_left_card(
     assets.image_fit(
         ui.painter(),
         "windowsIcons/pullup.png",
-        Rect::from_min_size(Pos2::new(header.right() - 20.0, header.center().y - 9.0), Vec2::splat(18.0)),
+        Rect::from_min_size(
+            Pos2::new(header.right() - 20.0, header.center().y - 9.0),
+            Vec2::splat(18.0),
+        ),
     );
 
     // Body.
@@ -456,12 +628,22 @@ fn draw_left_card(
     let font = FontId::proportional(10.0);
     let mut ry = body.top() + 5.0;
     for (index, (icon, text)) in rows.iter().enumerate() {
-        let row = Rect::from_min_size(Pos2::new(body.left() + 10.0, ry), Vec2::new(width - 20.0, 14.0));
-        let resp = ui.interact(row, Id::new(("com-lrow", x as i32, y as i32, index)), Sense::hover());
+        let row = Rect::from_min_size(
+            Pos2::new(body.left() + 10.0, ry),
+            Vec2::new(width - 20.0, 14.0),
+        );
+        let resp = ui.interact(
+            row,
+            Id::new(("com-lrow", x as i32, y as i32, index)),
+            Sense::hover(),
+        );
         assets.image_fit(
             ui.painter(),
             icon,
-            Rect::from_min_size(Pos2::new(row.left(), row.center().y - 7.0), Vec2::splat(14.0)),
+            Rect::from_min_size(
+                Pos2::new(row.left(), row.center().y - 7.0),
+                Vec2::splat(14.0),
+            ),
         );
         let color = if resp.hovered() {
             theme::rgb(0x2b72ff)
@@ -496,13 +678,13 @@ fn draw_left_card(
 fn draw_right_card(
     ui: &mut Ui,
     assets: &mut Assets,
-    x: f32,
-    y: f32,
+    origin: CardOrigin,
     title: &str,
     items: &[(&'static str, &'static str)],
-    selected: &mut Option<usize>,
-    base: &mut usize,
+    selection: Selection<'_>,
 ) -> f32 {
+    let CardOrigin { x, y } = origin;
+    let Selection { selected, base } = selection;
     let header_h = 18.0;
     let item_h = 60.0;
     let font = FontId::proportional(11.0);
@@ -553,7 +735,11 @@ fn draw_right_card(
             Align2::LEFT_CENTER,
             *text,
             font.clone(),
-            if is_selected { Color32::WHITE } else { Color32::BLACK },
+            if is_selected {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            },
         );
         iy += item_h;
     }
@@ -562,6 +748,7 @@ fn draw_right_card(
     iy + 15.0
 }
 
+/// Draws the small downward chevron used by drop-down buttons.
 fn draw_down_arrow(painter: &egui::Painter, at: Pos2, color: Color32) {
     painter.add(egui::Shape::convex_polygon(
         vec![
@@ -574,6 +761,10 @@ fn draw_down_arrow(painter: &egui::Painter, at: Pos2, color: Color32) {
     ));
 }
 
+/// Measures `text` in `font`, in points.
+///
+/// Exists because the layout places captions by measured width instead of
+/// allocating from egui's layout, so the measurement must match the painter.
 fn measure(ui: &Ui, text: &str, font: &FontId) -> f32 {
     ui.painter()
         .layout_no_wrap(text.to_owned(), font.clone(), Color32::BLACK)
@@ -586,10 +777,30 @@ fn measure(ui: &Ui, text: &str, font: &FontId) -> f32 {
 /// Selectable right-column items, in the order the detail indices are assigned
 /// while drawing (`draw_content`). Tuple: (icon, name, type, size).
 const SELECTABLE: &[(&str, &str, &str, &str)] = &[
-    ("windowsIcons/318(48x48).png", "Shared Documents", "File Folder", ""),
-    ("windowsIcons/318(48x48).png", "User's Documents", "File Folder", ""),
-    ("windowsIcons/334(48x48).png", "Local Disk (C:)", "Local Disk", "37.2 GB"),
-    ("windowsIcons/111(48x48).png", "CD Drive (D:)", "CD Drive", ""),
+    (
+        "windowsIcons/318(48x48).png",
+        "Shared Documents",
+        "File Folder",
+        "",
+    ),
+    (
+        "windowsIcons/318(48x48).png",
+        "User's Documents",
+        "File Folder",
+        "",
+    ),
+    (
+        "windowsIcons/334(48x48).png",
+        "Local Disk (C:)",
+        "Local Disk",
+        "37.2 GB",
+    ),
+    (
+        "windowsIcons/111(48x48).png",
+        "CD Drive (D:)",
+        "CD Drive",
+        "",
+    ),
     ("github-logo.png", "Github", "Shortcut", ""),
 ];
 
@@ -613,6 +824,7 @@ fn details_rows(selected: Option<usize>) -> Vec<(&'static str, &'static str)> {
 
 // ---- menu data ---------------------------------------------------------------
 
+/// A menu row with no hotkey, icon, or check mark.
 fn plain(text: &str) -> MenuItem {
     MenuItem::Item {
         icon: "",
@@ -623,6 +835,7 @@ fn plain(text: &str) -> MenuItem {
     }
 }
 
+/// A greyed-out menu row.
 fn disabled(text: &str) -> MenuItem {
     MenuItem::Item {
         icon: "",
@@ -633,6 +846,7 @@ fn disabled(text: &str) -> MenuItem {
     }
 }
 
+/// A menu row that shows a keyboard shortcut.
 fn with_hotkey(text: &str, hotkey: &str, is_disabled: bool) -> MenuItem {
     MenuItem::Item {
         icon: "",
@@ -643,6 +857,7 @@ fn with_hotkey(text: &str, hotkey: &str, is_disabled: bool) -> MenuItem {
     }
 }
 
+/// A menu row carrying a check mark, radio dot, or IE glyph.
 fn with_symbol(text: &str, symbol: Symbol) -> MenuItem {
     MenuItem::Item {
         icon: "",
@@ -653,6 +868,7 @@ fn with_symbol(text: &str, symbol: Symbol) -> MenuItem {
     }
 }
 
+/// A submenu row that opens the given child rows.
 fn submenu(icon: &'static str, text: &str, items: Vec<MenuItem>) -> MenuItem {
     MenuItem::Submenu {
         icon,
@@ -662,6 +878,7 @@ fn submenu(icon: &'static str, text: &str, items: Vec<MenuItem>) -> MenuItem {
     }
 }
 
+/// Builds My Computer's six menu-bar menus.
 fn build_menus() -> Vec<DropdownMenu> {
     let file = vec![
         disabled("Create Shortcut"),
@@ -788,11 +1005,29 @@ fn build_menus() -> Vec<DropdownMenu> {
     ];
 
     vec![
-        DropdownMenu { label: "File", items: file },
-        DropdownMenu { label: "Edit", items: edit },
-        DropdownMenu { label: "View", items: view },
-        DropdownMenu { label: "Favorites", items: favorites },
-        DropdownMenu { label: "Tools", items: tools },
-        DropdownMenu { label: "Help", items: help },
+        DropdownMenu {
+            label: "File",
+            items: file,
+        },
+        DropdownMenu {
+            label: "Edit",
+            items: edit,
+        },
+        DropdownMenu {
+            label: "View",
+            items: view,
+        },
+        DropdownMenu {
+            label: "Favorites",
+            items: favorites,
+        },
+        DropdownMenu {
+            label: "Tools",
+            items: tools,
+        },
+        DropdownMenu {
+            label: "Help",
+            items: help,
+        },
     ]
 }

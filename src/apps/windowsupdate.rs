@@ -17,7 +17,7 @@
 //!    [`crate::screens::updates`].
 //!
 //! Unlike the original, the page is not a picture of an updater: it drives the
-//! real engine in [`crate::update`]. *Get the latest updates* consults this
+//! real engine in [`crate::platform::update`]. *Get the latest updates* consults this
 //! project's **GitHub releases**, *Install Updates* downloads and verifies the
 //! release, and *View installation history* prints the audit log. Every refusal
 //! the engine can make (not newer, unverified digest, insecure source, low disk,
@@ -34,16 +34,18 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::apps::{AppCtx, XpApp};
-use crate::fonts;
+use crate::platform::update::{self, Manifest, UpdateError};
 use crate::screens::updates as update_scene;
-use crate::theme;
-use crate::update::{self, Manifest, UpdateError};
+use crate::ui::fonts;
+use crate::ui::theme;
 
 /// The caption registered with the shell.
 pub const WINDOW_TITLE: &str = "Windows Update";
 /// The icon the Start menu uses (`windowsIcons/322(16x16).png`).
 pub const WINDOW_ICON: &str = "windowsIcons/322(16x16).png";
+/// Width the page was transcribed at.
 pub const WINDOW_WIDTH: f32 = 660.0;
+/// Height that fits the banner, task column and the longest page.
 pub const WINDOW_HEIGHT: f32 = 520.0;
 
 /// The phase label that switches the page to Reborn XP's update scene.
@@ -54,6 +56,7 @@ const BANNER_H: f32 = 48.0;
 const PANE_W: f32 = 182.0;
 /// `#00309c` — the banner and the task column's deep blue.
 const BANNER: Color32 = theme::rgb(0x00309c);
+/// The task column's three entries, in order, with their captions.
 const TASKS: [(Task, &str); 3] = [
     (Task::Check, "Get the latest updates"),
     (Task::Settings, "Change your settings"),
@@ -63,8 +66,11 @@ const TASKS: [(Task, &str); 3] = [
 /// Which left-column entry is selected.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Task {
+    /// *Get the latest updates* — starts a check.
     Check,
+    /// *Change your settings* — shows which source is configured.
     Settings,
+    /// *View installation history* — prints the audit log.
     History,
 }
 
@@ -89,18 +95,26 @@ enum Phase {
 
 /// What the worker thread reports back.
 enum Message {
+    /// A check finished: the newest tag, and the installable release if any.
     Checked {
+        /// Newest release tag seen on the source, not necessarily installable.
         latest: Option<String>,
+        /// The engine's verdict for the running build.
         result: std::result::Result<Option<Manifest>, UpdateError>,
     },
+    /// A download finished; carries the staged version or the refusal.
     Installed(std::result::Result<String, UpdateError>),
+    /// A swap finished; carries the version now on disk.
     Applied(std::result::Result<String, UpdateError>),
+    /// A rollback finished; carries the version restored.
     Restored(std::result::Result<String, UpdateError>),
 }
 
 /// The applet's state.
 pub struct WindowsUpdate {
+    /// What the page is showing; replaced as the worker reports back.
     phase: Phase,
+    /// The running worker's channel, or `None` when nothing is in flight.
     worker: Option<Receiver<Message>>,
     /// Drives the marquee/"checking" animation, so the page is never frozen.
     started: Instant,
@@ -109,10 +123,13 @@ pub struct WindowsUpdate {
 }
 
 impl Default for WindowsUpdate {
+    /// Opens on a check, exactly as the real page does.
     fn default() -> Self {
         Self {
             // The page starts by checking, exactly like the real one.
-            phase: Phase::Working { label: "Checking for updates".to_owned() },
+            phase: Phase::Working {
+                label: "Checking for updates".to_owned(),
+            },
             worker: Some(spawn_check()),
             started: Instant::now(),
             task: Some(Task::Check),
@@ -123,7 +140,9 @@ impl Default for WindowsUpdate {
 impl WindowsUpdate {
     /// Starts a check on a worker thread.
     fn begin_check(&mut self) {
-        self.phase = Phase::Working { label: "Checking for updates".to_owned() };
+        self.phase = Phase::Working {
+            label: "Checking for updates".to_owned(),
+        };
         self.started = Instant::now();
         self.task = Some(Task::Check);
         self.worker = Some(spawn_check());
@@ -132,11 +151,15 @@ impl WindowsUpdate {
     /// Downloads and verifies the offered update on a worker thread, showing the
     /// update scene while it works.
     fn begin_install(&mut self, manifest: Manifest) {
-        self.phase = Phase::Working { label: INSTALLING_LABEL.to_owned() };
+        self.phase = Phase::Working {
+            label: INSTALLING_LABEL.to_owned(),
+        };
         self.started = Instant::now();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Message::Installed(update::stage(&manifest).map(|p| p.version)));
+            let _ = tx.send(Message::Installed(
+                update::stage(&manifest).map(|p| p.version),
+            ));
         });
         self.worker = Some(rx);
     }
@@ -174,9 +197,15 @@ impl WindowsUpdate {
             Ok(Message::Checked { latest, result }) => {
                 self.worker = None;
                 self.phase = match result {
-                    Ok(Some(manifest)) => Phase::Available { manifest, latest: latest.unwrap_or_default() },
+                    Ok(Some(manifest)) => Phase::Available {
+                        manifest,
+                        latest: latest.unwrap_or_default(),
+                    },
                     Ok(None) => Phase::UpToDate { latest },
-                    Err(error) => Phase::Failed { reason: error.to_string(), retry: true },
+                    Err(error) => Phase::Failed {
+                        reason: error.to_string(),
+                        retry: true,
+                    },
                 };
             }
             Ok(Message::Installed(Ok(version))) => {
@@ -185,7 +214,10 @@ impl WindowsUpdate {
             }
             Ok(Message::Installed(Err(error))) | Ok(Message::Applied(Err(error))) => {
                 self.worker = None;
-                self.phase = Phase::Failed { reason: error.to_string(), retry: true };
+                self.phase = Phase::Failed {
+                    reason: error.to_string(),
+                    retry: true,
+                };
             }
             Ok(Message::Applied(Ok(version))) => {
                 self.worker = None;
@@ -200,7 +232,10 @@ impl WindowsUpdate {
             }
             Ok(Message::Restored(Err(error))) => {
                 self.worker = None;
-                self.phase = Phase::Failed { reason: error.to_string(), retry: true };
+                self.phase = Phase::Failed {
+                    reason: error.to_string(),
+                    retry: true,
+                };
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -213,16 +248,19 @@ impl WindowsUpdate {
         }
     }
 
+    /// Reports whether a check or install is currently in flight.
     fn working(&self) -> bool {
         matches!(self.phase, Phase::Working { .. })
     }
 }
 
 impl XpApp for WindowsUpdate {
+    /// Requests the page's intrinsic size.
     fn natural_size(&self) -> Option<Vec2> {
         Some(Vec2::new(WINDOW_WIDTH, WINDOW_HEIGHT))
     }
 
+    /// Draws the banner, task column and page, then keeps the marquee moving.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         self.poll();
         let rect = ctx.content_rect;
@@ -298,7 +336,11 @@ impl WindowsUpdate {
                 Pos2::new(row.left() + 8.0, row.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                if selected { fonts::bold(11.0) } else { FontId::proportional(11.0) },
+                if selected {
+                    fonts::bold(11.0)
+                } else {
+                    FontId::proportional(11.0)
+                },
                 Color32::WHITE,
             );
             if resp.clicked() {
@@ -340,16 +382,20 @@ impl WindowsUpdate {
             Phase::Working { label } => {
                 let label = label.clone();
                 self.heading(p, inner, &label);
-                self.marquee(p, ui, Rect::from_min_size(
-                    Pos2::new(inner.left(), inner.top() + 44.0),
-                    Vec2::new(inner.width(), 18.0),
-                ));
+                self.marquee(
+                    p,
+                    ui,
+                    Rect::from_min_size(
+                        Pos2::new(inner.left(), inner.top() + 44.0),
+                        Vec2::new(inner.width(), 18.0),
+                    ),
+                );
                 self.paragraph(
                     p,
                     inner,
                     76.0,
-                    "Please wait while the Windows Update software looks for the latest updates \
-                     for your computer.",
+                    "Please wait while the Windows Update software looks for the latest \
+                     updates for your computer.",
                 );
             }
             Phase::UpToDate { latest } => {
@@ -370,7 +416,10 @@ impl WindowsUpdate {
                 );
                 if xp_button(
                     ui,
-                    Rect::from_min_size(Pos2::new(inner.left(), inner.top() + 118.0), Vec2::new(120.0, 24.0)),
+                    Rect::from_min_size(
+                        Pos2::new(inner.left(), inner.top() + 118.0),
+                        Vec2::new(120.0, 24.0),
+                    ),
                     "Check again",
                     true,
                 )
@@ -388,11 +437,19 @@ impl WindowsUpdate {
                     Vec2::new(inner.width(), 74.0),
                 );
                 theme::vgrad(p, row, theme::rgb(0xfff7e4), theme::rgb(0xffeec2));
-                p.rect_stroke(row, 3.0, Stroke::new(1.0, theme::rgb(0xe0b25a)), StrokeKind::Inside);
+                p.rect_stroke(
+                    row,
+                    3.0,
+                    Stroke::new(1.0, theme::rgb(0xe0b25a)),
+                    StrokeKind::Inside,
+                );
                 ctx.assets.image_fit(
                     p,
                     "windowsIcons/322(16x16).png",
-                    Rect::from_min_size(Pos2::new(row.left() + 10.0, row.top() + 12.0), Vec2::splat(24.0)),
+                    Rect::from_min_size(
+                        Pos2::new(row.left() + 10.0, row.top() + 12.0),
+                        Vec2::splat(24.0),
+                    ),
                 );
                 p.text(
                     Pos2::new(row.left() + 44.0, row.top() + 12.0),
@@ -484,7 +541,7 @@ impl WindowsUpdate {
             }
             Phase::Settings => {
                 self.heading(p, inner, "Windows Update settings");
-                let source = crate::settings::Settings::load()
+                let source = crate::core::settings::Settings::load()
                     .update_source
                     .unwrap_or_else(update::default_source);
                 self.paragraph(
@@ -505,61 +562,77 @@ impl WindowsUpdate {
                     self.begin_rollback();
                 }
             }
-            Phase::History => {
-                self.heading(p, inner, "Installation history");
-                let entries = update::log_entries();
-                if entries.is_empty() {
-                    self.paragraph(p, inner, 44.0, "No update activity has been recorded yet.");
-                }
-                let mut y = inner.top() + 40.0;
-                for entry in entries.iter().take(12) {
-                    if y + 18.0 > inner.bottom() {
-                        break;
-                    }
-                    p.text(
-                        Pos2::new(inner.left(), y),
-                        Align2::LEFT_TOP,
-                        format!(
-                            "{}  {:<8} {:<8} {}",
-                            entry.at,
-                            entry.action,
-                            entry.version.clone().unwrap_or_default(),
-                            entry.detail
-                        ),
-                        FontId::proportional(10.0),
-                        theme::rgb(0x303030),
-                    );
-                    y += 18.0;
-                }
+            Phase::History => self.page_history(p, inner),
+            Phase::Failed { reason, retry } => self.page_failed(p, ui, inner, reason, *retry),
+        }
+    }
+
+    /// Draws the audit log, newest entries first and capped to the page height.
+    fn page_history(&self, p: &egui::Painter, inner: Rect) {
+        self.heading(p, inner, "Installation history");
+        let entries = update::log_entries();
+        if entries.is_empty() {
+            self.paragraph(p, inner, 44.0, "No update activity has been recorded yet.");
+        }
+        let mut y = inner.top() + 40.0;
+        for entry in entries.iter().take(12) {
+            if y + 18.0 > inner.bottom() {
+                break;
             }
-            Phase::Failed { reason, retry } => {
-                let reason = reason.clone();
-                let retry = *retry;
-                p.text(
-                    Pos2::new(inner.left(), inner.top()),
-                    Align2::LEFT_TOP,
-                    "Windows Update could not complete",
-                    fonts::bold(15.0),
-                    theme::rgb(0xa40000),
-                );
-                self.paragraph(p, inner, 34.0, &reason);
-                self.paragraph(
-                    p,
-                    inner,
-                    92.0,
-                    "No changes were made to the installed build. Updates are only installed when \
-                     they are a higher version, come from https, and match a published SHA-256.",
-                );
-                if retry {
-                    let again = Rect::from_min_size(
-                        Pos2::new(inner.left(), inner.bottom() - 30.0),
-                        Vec2::new(120.0, 26.0),
-                    );
-                    if xp_button(ui, again, "Try again", true).clicked() {
-                        self.begin_check();
-                    }
-                }
-            }
+            p.text(
+                Pos2::new(inner.left(), y),
+                Align2::LEFT_TOP,
+                format!(
+                    "{}  {:<8} {:<8} {}",
+                    entry.at,
+                    entry.action,
+                    entry.version.clone().unwrap_or_default(),
+                    entry.detail
+                ),
+                FontId::proportional(10.0),
+                theme::rgb(0x303030),
+            );
+            y += 18.0;
+        }
+    }
+
+    /// Draws a refusal or failure, with the retry action when it is safe.
+    ///
+    /// The paragraph under the reason states what *was not* changed, because a
+    /// failed update is the moment a user most needs to know their build is
+    /// untouched.
+    fn page_failed(
+        &mut self,
+        p: &egui::Painter,
+        ui: &mut Ui,
+        inner: Rect,
+        reason: &str,
+        retry: bool,
+    ) {
+        p.text(
+            Pos2::new(inner.left(), inner.top()),
+            Align2::LEFT_TOP,
+            "Windows Update could not complete",
+            fonts::bold(15.0),
+            theme::rgb(0xa40000),
+        );
+        self.paragraph(p, inner, 34.0, reason);
+        self.paragraph(
+            p,
+            inner,
+            92.0,
+            "No changes were made to the installed build. Updates are only installed when \
+             they are a higher version, come from https, and match a published SHA-256.",
+        );
+        if !retry {
+            return;
+        }
+        let again = Rect::from_min_size(
+            Pos2::new(inner.left(), inner.bottom() - 30.0),
+            Vec2::new(120.0, 26.0),
+        );
+        if xp_button(ui, again, "Try again", true).clicked() {
+            self.begin_check();
         }
     }
 
@@ -572,10 +645,12 @@ impl WindowsUpdate {
         format!("Installing Windows Updates... {percent}%")
     }
 
+    /// Reports whether a backup exists to restore.
     fn can_rollback(&self) -> bool {
         !update::log_entries().is_empty()
     }
 
+    /// Draws the page heading in Windows Update blue.
     fn heading(&self, p: &egui::Painter, inner: Rect, text: &str) {
         p.text(
             Pos2::new(inner.left(), inner.top()),
@@ -586,6 +661,7 @@ impl WindowsUpdate {
         );
     }
 
+    /// Draws a wrapped body paragraph at `y` from the page's top.
     fn paragraph(&self, p: &egui::Painter, inner: Rect, y: f32, text: &str) {
         let lines = wrap(p, text, &FontId::proportional(11.0), inner.width());
         for (index, line) in lines.iter().enumerate() {
@@ -611,7 +687,10 @@ impl WindowsUpdate {
         while x < inner.right() {
             let block = Rect::from_min_size(
                 Pos2::new(x.max(inner.left()), inner.top()),
-                Vec2::new(block_w.min(inner.right() - x.max(inner.left())), inner.height()),
+                Vec2::new(
+                    block_w.min(inner.right() - x.max(inner.left())),
+                    inner.height(),
+                ),
             );
             if block.width() > 0.0 {
                 theme::vgrad(p, block, theme::rgb(0x9ee15b), theme::rgb(0x3f9b18));
@@ -628,12 +707,15 @@ impl WindowsUpdate {
 fn spawn_check() -> Receiver<Message> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let settings = crate::settings::Settings::load();
+        let settings = crate::core::settings::Settings::load();
         let source = settings
             .update_source
             .unwrap_or_else(update::default_source);
         let repo = update::configured_repo();
-        let latest = update::latest_release(&repo).ok().flatten().map(|release| release.tag);
+        let latest = update::latest_release(&repo)
+            .ok()
+            .flatten()
+            .map(|release| release.tag);
         let result = update::check_status(&source);
         let _ = tx.send(Message::Checked { latest, result });
     });
@@ -645,18 +727,41 @@ fn spawn_check() -> Receiver<Message> {
 /// A classic XP push button (the same shape the other applets use).
 fn xp_button(ui: &mut Ui, rect: Rect, label: &str, enabled: bool) -> egui::Response {
     let id = Id::new(("wu-button", label));
-    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let hovered = enabled && resp.hovered();
     theme::vgrad(
         ui.painter(),
         rect,
-        if hovered { theme::rgb(0xfdf5e8) } else { theme::rgb(0xf7f7f4) },
-        if hovered { theme::rgb(0xf6cf9c) } else { theme::rgb(0xdedfd7) },
+        if hovered {
+            theme::rgb(0xfdf5e8)
+        } else {
+            theme::rgb(0xf7f7f4)
+        },
+        if hovered {
+            theme::rgb(0xf6cf9c)
+        } else {
+            theme::rgb(0xdedfd7)
+        },
     );
     ui.painter().rect_stroke(
         rect,
         3.0,
-        Stroke::new(1.0, if enabled { theme::rgb(0x003c74) } else { theme::rgb(0x9a9a90) }),
+        Stroke::new(
+            1.0,
+            if enabled {
+                theme::rgb(0x003c74)
+            } else {
+                theme::rgb(0x9a9a90)
+            },
+        ),
         StrokeKind::Inside,
     );
     ui.painter().text(
@@ -664,7 +769,11 @@ fn xp_button(ui: &mut Ui, rect: Rect, label: &str, enabled: bool) -> egui::Respo
         Align2::CENTER_CENTER,
         label,
         fonts::bold(11.0),
-        if enabled { Color32::BLACK } else { Color32::from_gray(150) },
+        if enabled {
+            Color32::BLACK
+        } else {
+            Color32::from_gray(150)
+        },
     );
     resp
 }
@@ -674,8 +783,15 @@ fn wrap(p: &egui::Painter, text: &str, font: &FontId, max_width: f32) -> Vec<Str
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
-        let candidate = if current.is_empty() { word.to_owned() } else { format!("{current} {word}") };
-        let width = p.layout_no_wrap(candidate.clone(), font.clone(), Color32::BLACK).size().x;
+        let candidate = if current.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{current} {word}")
+        };
+        let width = p
+            .layout_no_wrap(candidate.clone(), font.clone(), Color32::BLACK)
+            .size()
+            .x;
         if width <= max_width || current.is_empty() {
             current = candidate;
         } else {
@@ -696,7 +812,13 @@ fn first_lines(text: &str, count: usize, max_chars: usize) -> String {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .take(count)
-        .map(|line| if line.chars().count() > max_chars { format!("{}…", line.chars().take(max_chars).collect::<String>()) } else { line.to_owned() })
+        .map(|line| {
+            if line.chars().count() > max_chars {
+                format!("{}…", line.chars().take(max_chars).collect::<String>())
+            } else {
+                line.to_owned()
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

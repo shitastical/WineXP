@@ -17,75 +17,132 @@
 //! The OOBE wizard reuses this scene for its final step, swapping the heading
 //! for `Installing system files... N%` / `Copying additional files... N%`.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Ui, Vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Ui, Vec2};
 
-use crate::assets::Assets;
-use crate::theme;
+use crate::ui::assets::Assets;
+use crate::ui::theme;
 
 /// The scene's page colour `#5a7edc`.
 const PAGE: Color32 = theme::rgb(0x5a7edc);
+
 /// `#00309c` top/bottom bands.
 const BAND: Color32 = theme::rgb(0x00309c);
+
 /// `grid-template-rows: 80px auto 96px`.
 const TOP_H: f32 = 80.0;
+
+/// Height of the bottom band, from the same grid template.
 const BOTTOM_H: f32 = 96.0;
+
+/// The radial highlight's tint `#94b4ef`.
+const GLOW: u32 = 0x94b4ef;
+
+/// Width of the logo above the heading.
+const LOGO_W: f32 = 137.0;
+
+/// Height of the logo above the heading.
+const LOGO_H: f32 = 86.0;
 
 /// Renders the updates scene with `text` as the `#update-xp-text` heading.
 pub fn render(ui: &Ui, assets: &mut Assets, screen: Rect, text: &str) {
-    let p = ui.painter();
-    p.rect_filled(screen, 0.0, PAGE);
+    let painter = ui.painter();
+    painter.rect_filled(screen, 0.0, PAGE);
 
-    let mid = Rect::from_min_max(
+    let middle = middle_rect(screen);
+    draw_glow(painter, middle);
+    draw_bands(painter, screen);
+    draw_content(painter, assets, middle, screen, text);
+}
+
+/// The middle grid cell that holds the logo and heading.
+///
+/// The bands are laid out from the screen edges, so this rect is derived rather
+/// than stored; both the glow and the content must agree on it.
+fn middle_rect(screen: Rect) -> Rect {
+    Rect::from_min_max(
         Pos2::new(screen.left(), screen.top() + TOP_H),
         Pos2::new(screen.right(), screen.bottom() - BOTTOM_H),
-    );
+    )
+}
 
-    // `radial-gradient(circle at 10% 10%, #94b4efff 0, #94b4ef00 25%)`.
-    let origin = Pos2::new(mid.left() + mid.width() * 0.1, mid.top() + mid.height() * 0.1);
-    let radius = mid.width().max(mid.height()) * 0.25;
+/// Paints the 40-step radial highlight anchored at the middle cell's 10%/10%.
+///
+/// `radial-gradient(circle at 10% 10%, #94b4efff 0, #94b4ef00 25%)` is drawn as
+/// concentric circles because egui has no native radial shader.
+fn draw_glow(painter: &Painter, middle: Rect) {
+    let origin = Pos2::new(
+        middle.left() + middle.width() * 0.1,
+        middle.top() + middle.height() * 0.1,
+    );
+    let radius = middle.width().max(middle.height()) * 0.25;
+
     for step in (1..=40).rev() {
         let t = step as f32 / 40.0;
-        p.circle_filled(origin, radius * t, theme::rgba(0x94b4ef, ((1.0 - t) * 110.0) as u8));
+        painter.circle_filled(
+            origin,
+            radius * t,
+            theme::rgba(GLOW, ((1.0 - t) * 110.0) as u8),
+        );
     }
+}
 
-    // Bands plus their 2 px `linear-gradient` rules on the inner edges.
+/// Draws the two dark bands and their 2 px inner gradient rules.
+///
+/// The rules are painted after the bands so they sit on the inner edges, which
+/// is the source's `border-image` behaviour.
+fn draw_bands(painter: &Painter, screen: Rect) {
     let top = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOP_H));
     let bottom = Rect::from_min_size(
         Pos2::new(screen.left(), screen.bottom() - BOTTOM_H),
         Vec2::new(screen.width(), BOTTOM_H),
     );
-    p.rect_filled(top, 0.0, BAND);
-    p.rect_filled(bottom, 0.0, BAND);
+    painter.rect_filled(top, 0.0, BAND);
+    painter.rect_filled(bottom, 0.0, BAND);
+
     rule(
-        p,
-        Rect::from_min_size(Pos2::new(top.left(), top.bottom() - 2.0), Vec2::new(top.width(), 2.0)),
+        painter,
+        Rect::from_min_size(
+            Pos2::new(top.left(), top.bottom() - 2.0),
+            Vec2::new(top.width(), 2.0),
+        ),
         &[0x5076d4, 0xc7ddff, 0xc7ddff, 0x5076d4],
     );
     rule(
-        p,
-        Rect::from_min_size(Pos2::new(bottom.left(), bottom.top()), Vec2::new(bottom.width(), 2.0)),
+        painter,
+        Rect::from_min_size(
+            Pos2::new(bottom.left(), bottom.top()),
+            Vec2::new(bottom.width(), 2.0),
+        ),
         &[0x003399, 0xf49439, 0xf49439, 0x003399],
     );
+}
 
-    // The centred content column: logo, heading, note.
-    let logo = Vec2::new(137.0, 86.0);
-    let block_h = logo.y + 25.0 + 38.0 + 10.0 + 22.0;
-    let mut y = mid.top() + (mid.height() - block_h) / 2.0;
+/// Draws the centred column: logo, heading, and the "do not turn off" note.
+///
+/// The column is vertically centred as a block, so its total height is summed
+/// up front instead of being accumulated while painting.
+fn draw_content(painter: &Painter, assets: &mut Assets, middle: Rect, screen: Rect, text: &str) {
+    let logo = Vec2::new(LOGO_W, LOGO_H);
+    let block_height = logo.y + 25.0 + 38.0 + 10.0 + 22.0;
+    let mut y = middle.top() + (middle.height() - block_height) / 2.0;
+
     assets.image_fit(
-        p,
+        painter,
         "oobe/logonlogo.png",
         Rect::from_min_size(Pos2::new(screen.center().x - logo.x / 2.0, y), logo),
     );
+
     y += logo.y + 25.0;
-    p.text(
+    painter.text(
         Pos2::new(screen.center().x, y),
         Align2::CENTER_TOP,
         text,
         FontId::proportional(24.0),
         Color32::WHITE,
     );
+
     y += 48.0;
-    p.text(
+    painter.text(
         Pos2::new(screen.center().x, y),
         Align2::CENTER_TOP,
         "Do not turn off or unplug your computer.",
@@ -95,12 +152,16 @@ pub fn render(ui: &Ui, assets: &mut Assets, screen: Rect, text: &str) {
 }
 
 /// `linear-gradient(to right, …)` approximated with evenly spaced stops.
-fn rule(p: &egui::Painter, rect: Rect, colors: &[u32]) {
+///
+/// egui paints only linear RGB ramps, so a multi-stop CSS gradient is emulated
+/// with one solid slice per stop.
+fn rule(painter: &Painter, rect: Rect, colors: &[u32]) {
     let step = rect.width() / colors.len() as f32;
-    for (i, hex) in colors.iter().enumerate() {
-        p.rect_filled(
+
+    for (index, hex) in colors.iter().enumerate() {
+        painter.rect_filled(
             Rect::from_min_size(
-                Pos2::new(rect.left() + i as f32 * step, rect.top()),
+                Pos2::new(rect.left() + index as f32 * step, rect.top()),
                 Vec2::new(step, rect.height()),
             ),
             0.0,

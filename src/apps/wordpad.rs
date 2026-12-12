@@ -57,10 +57,10 @@ use egui::{
 };
 
 use crate::apps::{place, AppCtx, XpApp};
-use crate::assets::Assets;
-use crate::fonts;
-use crate::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
-use crate::theme;
+use crate::ui::assets::Assets;
+use crate::ui::fonts;
+use crate::ui::menu::{self, DropdownMenu, DropdownState, MenuItem, Symbol};
+use crate::ui::theme;
 
 // ---- metrics ----------------------------------------------------------------
 
@@ -206,12 +206,18 @@ enum Glyph {
 
 /// One entry in a toolbar row.
 enum RowItem {
+    /// A clickable button carrying one glyph.
     Button {
+        /// The line art drawn inside the button.
         glyph: Glyph,
+        /// The command the button issues when clicked.
         action: Action,
+        /// Whether the button paints in its pressed state, for the toggles.
         toggled: bool,
+        /// Whether the button accepts clicks; disabled buttons paint greyed.
         enabled: bool,
     },
+    /// A vertical divider between button groups.
     Separator,
 }
 
@@ -245,7 +251,13 @@ fn toolbar_items(undo: bool, redo: bool) -> Vec<RowItem> {
 }
 
 /// The format bar (character + paragraph toggles).
-fn format_items(bold: bool, italic: bool, underline: bool, align: Align, bullets: bool) -> Vec<RowItem> {
+fn format_items(
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    align: Align,
+    bullets: bool,
+) -> Vec<RowItem> {
     let t = |glyph: Glyph, action: Action, toggled: bool| RowItem::Button {
         glyph,
         action,
@@ -260,7 +272,11 @@ fn format_items(bold: bool, italic: bool, underline: bool, align: Align, bullets
         t(Glyph::Color, Action::Color, false),
         RowItem::Separator,
         t(Glyph::AlignLeft, Action::AlignLeft, align == Align::LEFT),
-        t(Glyph::AlignCenter, Action::AlignCenter, align == Align::Center),
+        t(
+            Glyph::AlignCenter,
+            Action::AlignCenter,
+            align == Align::Center,
+        ),
         t(Glyph::AlignRight, Action::AlignRight, align == Align::RIGHT),
         RowItem::Separator,
         t(Glyph::Bullets, Action::Bullets, bullets),
@@ -303,7 +319,11 @@ fn draw_glyph(p: &egui::Painter, glyph: Glyph, rect: Rect, ink: Color32, swatch:
         }
         Glyph::Save => {
             page((2.5, 2.5), (13.5, 13.5));
-            p.rect_filled(Rect::from_min_max(point((5.5, 2.5)), point((10.5, 6.5))), 0.0, ink);
+            p.rect_filled(
+                Rect::from_min_max(point((5.5, 2.5)), point((10.5, 6.5))),
+                0.0,
+                ink,
+            );
             page((4.5, 9.0), (11.5, 13.5));
         }
         Glyph::Print => {
@@ -313,7 +333,10 @@ fn draw_glyph(p: &egui::Painter, glyph: Glyph, rect: Rect, ink: Color32, swatch:
         }
         Glyph::Find => {
             p.circle_stroke(point((6.5, 6.5)), 4.0, stroke);
-            p.line_segment([point((9.5, 9.5)), point((13.5, 13.5))], Stroke::new(1.5, ink));
+            p.line_segment(
+                [point((9.5, 9.5)), point((13.5, 13.5))],
+                Stroke::new(1.5, ink),
+            );
         }
         Glyph::Cut => {
             line((5.0, 2.5), (11.5, 10.5));
@@ -332,7 +355,11 @@ fn draw_glyph(p: &egui::Painter, glyph: Glyph, rect: Rect, ink: Color32, swatch:
         }
         Glyph::Paste => {
             page((3.0, 3.5), (13.0, 14.0));
-            p.rect_filled(Rect::from_min_max(point((6.0, 1.5)), point((10.0, 4.5))), 0.0, ink);
+            p.rect_filled(
+                Rect::from_min_max(point((6.0, 1.5)), point((10.0, 4.5))),
+                0.0,
+                ink,
+            );
         }
         Glyph::Undo => {
             p.add(egui::Shape::line(
@@ -362,7 +389,13 @@ fn draw_glyph(p: &egui::Painter, glyph: Glyph, rect: Rect, ink: Color32, swatch:
             line((8.0, 8.0), (11.0, 8.5));
         }
         Glyph::Bold => {
-            p.text(rect.center(), Align2::CENTER_CENTER, "B", fonts::bold(12.0), ink);
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "B",
+                fonts::bold(12.0),
+                ink,
+            );
         }
         Glyph::Italic => {
             // A slanted serif "I" (stand-in for the italic style button).
@@ -405,16 +438,27 @@ fn draw_glyph(p: &egui::Painter, glyph: Glyph, rect: Rect, ink: Color32, swatch:
     }
 }
 
+/// The two out-parameters one toolbar row reports through.
+///
+/// A row both records the `Color` button's rect, so a later frame can hit-test
+/// it, and reports the command the user clicked. Bundling the pair keeps
+/// [`button_row`] inside the six-parameter limit.
+struct ButtonSink<'a> {
+    /// Receives the `Color` button's rect when the row contains that button.
+    color_button: &'a mut Option<Rect>,
+    /// Receives the command the user clicked, if any.
+    action: &'a mut Option<Action>,
+}
+
 /// Draws one toolbar row of small bordered XP buttons; records the `Color`
-/// button's rect in `color_button` and the clicked command in `out`.
+/// button's rect and the clicked command through `sink`.
 fn button_row(
     ui: &mut Ui,
     rect: Rect,
     row: &'static str,
     items: &[RowItem],
     swatch: Color32,
-    color_button: &mut Option<Rect>,
-    out: &mut Option<Action>,
+    sink: ButtonSink<'_>,
 ) {
     let p = ui.painter();
     theme::vgrad(p, rect, theme::rgb(0xfaf9f4), theme::rgb(0xecebe4));
@@ -467,13 +511,29 @@ fn button_row(
                 let down = *enabled && resp.is_pointer_button_down_on();
                 let sunken = *enabled && (*toggled || down);
                 let (top, bottom, border) = if !*enabled {
-                    (theme::rgb(0xf4f3ee), theme::rgb(0xe8e7e0), theme::rgb(0xdcdad2))
+                    (
+                        theme::rgb(0xf4f3ee),
+                        theme::rgb(0xe8e7e0),
+                        theme::rgb(0xdcdad2),
+                    )
                 } else if sunken {
-                    (theme::rgb(0xdcdad1), theme::rgb(0xc9c7be), theme::rgb(0x9c9a92))
+                    (
+                        theme::rgb(0xdcdad1),
+                        theme::rgb(0xc9c7be),
+                        theme::rgb(0x9c9a92),
+                    )
                 } else if hovered {
-                    (theme::rgb(0xfdf4e3), theme::rgb(0xf7d9a6), theme::rgb(0xe9a94f))
+                    (
+                        theme::rgb(0xfdf4e3),
+                        theme::rgb(0xf7d9a6),
+                        theme::rgb(0xe9a94f),
+                    )
                 } else {
-                    (theme::rgb(0xfbfaf6), theme::rgb(0xf1f0ea), theme::rgb(0xd8d6cd))
+                    (
+                        theme::rgb(0xfbfaf6),
+                        theme::rgb(0xf1f0ea),
+                        theme::rgb(0xd8d6cd),
+                    )
                 };
                 theme::vgrad(p, btn, top, bottom);
                 p.rect_stroke(btn, 2.0, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -485,12 +545,18 @@ fn button_row(
                 } else {
                     Color32::from_gray(180)
                 };
-                draw_glyph(p, *glyph, Rect::from_center_size(btn.center(), Vec2::splat(ICON)), ink, swatch);
+                draw_glyph(
+                    p,
+                    *glyph,
+                    Rect::from_center_size(btn.center(), Vec2::splat(ICON)),
+                    ink,
+                    swatch,
+                );
                 if *glyph == Glyph::Color {
-                    *color_button = Some(btn);
+                    *sink.color_button = Some(btn);
                 }
                 if *enabled && resp.clicked() {
-                    *out = Some(*action);
+                    *sink.action = Some(*action);
                 }
                 x += BTN + 1.0;
             }
@@ -560,7 +626,10 @@ fn draw_status_bar(ui: &Ui, rect: Rect, characters: usize) {
     );
     let left = Rect::from_min_max(
         Pos2::new(rect.left() + 3.0, rect.top() + 3.0),
-        Pos2::new(rect.left() + (rect.width() * 0.5).max(90.0), rect.bottom() - 3.0),
+        Pos2::new(
+            rect.left() + (rect.width() * 0.5).max(90.0),
+            rect.bottom() - 3.0,
+        ),
     );
     let right = Rect::from_min_max(
         Pos2::new(left.right() + 3.0, rect.top() + 3.0),
@@ -604,7 +673,12 @@ fn push_button(ui: &mut Ui, id: Id, rect: Rect, label: &str) -> bool {
     };
     let p = ui.painter();
     theme::vgrad(p, rect, top, bottom);
-    p.rect_stroke(rect, 3.0, Stroke::new(1.0, theme::rgb(0x003c74)), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0, theme::rgb(0x003c74)),
+        StrokeKind::Inside,
+    );
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -619,9 +693,10 @@ fn push_button(ui: &mut Ui, id: Id, rect: Rect, label: &str) -> bool {
 /// pattern from egui's own `TextEditState` documentation).
 fn select(ui: &Ui, doc_id: Id, from: usize, to: usize) {
     let mut state = TextEditState::load(ui.ctx(), doc_id).unwrap_or_default();
-    state
-        .cursor
-        .set_char_range(Some(CCursorRange::two(CCursor::new(from), CCursor::new(to))));
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(from),
+        CCursor::new(to),
+    )));
     state.store(ui.ctx(), doc_id);
 }
 
@@ -643,41 +718,58 @@ fn find_in(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
 
 /// WordPad's window state.
 pub struct WordPad {
+    /// The whole document. This port keeps plain text, not a rich-text model.
     text: String,
     /// `None` renders as `Untitled` in the caption.
     file_name: Option<String>,
+    /// Whether the document has unsaved edits, shown as a leading `*`.
     dirty: bool,
-    // Character formatting (visual — see the module docs).
+    /// Whether the document is painted in the bold face.
     bold: bool,
+    /// Whether the document is painted in italics.
     italic: bool,
+    /// Whether the document is underlined.
     underline: bool,
+    /// Colour every character is painted in.
     text_color: Color32,
+    /// Paragraph alignment applied to the whole document.
     align: Align,
+    /// Whether every non-empty line carries the bullet prefix.
     bullets: bool,
-    // View toggles.
+    /// Whether the standard toolbar row is shown.
     show_toolbar: bool,
+    /// Whether the format bar row is shown.
     show_format_bar: bool,
+    /// Whether the ruler strip is shown.
     show_ruler: bool,
+    /// Whether the status bar is shown.
     show_status_bar: bool,
-    // Menu / popup state.
+    /// Open dropdown state shared by the menu bar.
     dropdown: DropdownState,
+    /// Whether the colour palette popup is open.
     color_palette: bool,
     /// Rect of the `Color` button, captured each frame by `button_row`.
     color_button: Option<Rect>,
+    /// Whether the About box is open; it is the only thing that blocks input.
     about: bool,
-    // Find bar.
+    /// Whether the in-window find bar is shown.
     find_open: bool,
+    /// The text currently in the find field.
     find_query: String,
     /// Character index to resume `Find Next` from.
     find_from: usize,
+    /// Result message shown beside the find buttons.
     find_message: String,
-    // Snapshot undo/redo (frame granular, like typing in one burst).
+    /// Snapshot history, one entry per edited frame.
     undo: Vec<String>,
+    /// Snapshots undone and available to redo.
     redo: Vec<String>,
+    /// The document as of the last snapshot, used to detect a change.
     last_text: String,
 }
 
 impl Default for WordPad {
+    /// Starts Untitled, with the standard and format bars visible.
     fn default() -> Self {
         Self {
             text: String::new(),
@@ -919,7 +1011,12 @@ impl WordPad {
         {
             let p = ui.painter();
             p.rect_filled(rect, 0.0, theme::rgb(0xf0f0ea));
-            p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+            p.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, Color32::BLACK),
+                StrokeKind::Inside,
+            );
         }
         for (index, color) in PALETTE.iter().enumerate() {
             let cell = Rect::from_min_size(
@@ -932,19 +1029,12 @@ impl WordPad {
             let resp = ui.interact(cell, Id::new(("wordpad-palette", index)), Sense::click());
             let p = ui.painter();
             p.rect_filled(cell, 0.0, *color);
-            p.rect_stroke(
-                cell,
-                0.0,
-                Stroke::new(
-                    1.0,
-                    if resp.hovered() {
-                        theme::rgb(0x003c74)
-                    } else {
-                        theme::rgb(0x808080)
-                    },
-                ),
-                StrokeKind::Inside,
-            );
+            let border = if resp.hovered() {
+                theme::rgb(0x003c74)
+            } else {
+                theme::rgb(0x808080)
+            };
+            p.rect_stroke(cell, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
             if resp.clicked() {
                 self.text_color = *color;
                 self.color_palette = false;
@@ -980,7 +1070,12 @@ impl WordPad {
             Pos2::new(dialog.left() + 3.0, dialog.top() + 22.0),
             Pos2::new(dialog.right() - 3.0, dialog.bottom() - 3.0),
         );
-        theme::vgrad(ui.painter(), client, theme::rgb(0xf5f4ef), theme::rgb(0xedebe4));
+        theme::vgrad(
+            ui.painter(),
+            client,
+            theme::rgb(0xf5f4ef),
+            theme::rgb(0xedebe4),
+        );
         ui.painter().rect_stroke(
             client,
             0.0,
@@ -1009,14 +1104,10 @@ impl WordPad {
         }
         let c = close.center();
         let cross = Stroke::new(1.5, Color32::WHITE);
-        ui.painter().line_segment(
-            [c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)],
-            cross,
-        );
-        ui.painter().line_segment(
-            [c + Vec2::new(3.5, -3.5), c + Vec2::new(-3.5, 3.5)],
-            cross,
-        );
+        ui.painter()
+            .line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], cross);
+        ui.painter()
+            .line_segment([c + Vec2::new(3.5, -3.5), c + Vec2::new(-3.5, 3.5)], cross);
 
         // The shell's WordPad icon (`startmenu.rs` maps this asset to WordPad);
         // Reborn XP's `wordpad.png` is not bundled in `assets/`.
@@ -1088,6 +1179,7 @@ impl WordPad {
         self.dirty = true;
     }
 
+    /// Restores the previous snapshot and offers the current one to redo.
     fn undo_step(&mut self) {
         if let Some(prev) = self.undo.pop() {
             self.redo
@@ -1097,6 +1189,7 @@ impl WordPad {
         }
     }
 
+    /// Re-applies the most recently undone snapshot.
     fn redo_step(&mut self) {
         if let Some(next) = self.redo.pop() {
             self.undo
@@ -1142,11 +1235,7 @@ impl WordPad {
             Action::Exit => ctx.request_close(),
             // Drawn disabled (no file dialog / printer through `AppCtx`), and
             // `Help Topics` has no action upstream either.
-            Action::Open
-            | Action::Save
-            | Action::SaveAs
-            | Action::Print
-            | Action::HelpTopics => {}
+            Action::Open | Action::Save | Action::SaveAs | Action::Print | Action::HelpTopics => {}
             Action::Undo => self.undo_step(),
             Action::Redo => self.redo_step(),
             Action::Cut => clipboard(ui, doc_id, ViewportCommand::RequestCut),
@@ -1183,9 +1272,16 @@ impl WordPad {
 }
 
 impl XpApp for WordPad {
+    /// The caption, including the dirty marker.
     fn title(&self) -> Option<String> {
         Some(self.title())
     }
+
+    /// Draws the chrome, then the document, then the popups.
+    ///
+    /// The order is the paint order: toolbar rows push the document down, the
+    /// popups are drawn last so they sit above it, and the frame's typing is
+    /// folded into the undo history before the queued command runs.
     fn ui(&mut self, ui: &mut Ui, ctx: &mut AppCtx) {
         let area = ctx.content_rect;
         // Stable per-window id: the document's `TextEditState` (caret, selection)
@@ -1225,8 +1321,10 @@ impl XpApp for WordPad {
                 "toolbar",
                 &items,
                 self.text_color,
-                &mut self.color_button,
-                &mut action,
+                ButtonSink {
+                    color_button: &mut self.color_button,
+                    action: &mut action,
+                },
             );
         }
         if self.show_format_bar {
@@ -1246,8 +1344,10 @@ impl XpApp for WordPad {
                 "format",
                 &items,
                 self.text_color,
-                &mut self.color_button,
-                &mut action,
+                ButtonSink {
+                    color_button: &mut self.color_button,
+                    action: &mut action,
+                },
             );
         }
         if self.show_ruler {
@@ -1259,10 +1359,7 @@ impl XpApp for WordPad {
 
         // ---- document --------------------------------------------------------
         let status = self.show_status_bar.then(|| {
-            Rect::from_min_max(
-                Pos2::new(area.left(), area.bottom() - STATUS_H),
-                area.max,
-            )
+            Rect::from_min_max(Pos2::new(area.left(), area.bottom() - STATUS_H), area.max)
         });
         let doc_bottom = status.map_or(area.bottom(), |r| r.top()).max(y);
         let doc = Rect::from_min_max(
@@ -1301,21 +1398,23 @@ impl XpApp for WordPad {
             // The About box is the only thing that blocks the document.
             let interactive = !self.about;
             let buffer = &mut self.text;
-            let mut layouter =
-                move |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| -> Arc<egui::text::Galley> {
-                    let mut job = egui::text::LayoutJob::simple(
-                        buffer.as_str().to_owned(),
-                        font.clone(),
-                        color,
-                        wrap_width,
-                    );
-                    for section in &mut job.sections {
-                        section.format.italics = italics;
-                        section.format.underline = underline;
-                    }
-                    job.halign = halign;
-                    ui.painter().layout_job(job)
-                };
+            let mut layouter = move |ui: &Ui,
+                                     buffer: &dyn egui::TextBuffer,
+                                     wrap_width: f32|
+                  -> Arc<egui::text::Galley> {
+                let mut job = egui::text::LayoutJob::simple(
+                    buffer.as_str().to_owned(),
+                    font.clone(),
+                    color,
+                    wrap_width,
+                );
+                for section in &mut job.sections {
+                    section.format.italics = italics;
+                    section.format.underline = underline;
+                }
+                job.halign = halign;
+                ui.painter().layout_job(job)
+            };
             place(ui, doc.shrink(3.0), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 egui::ScrollArea::vertical()

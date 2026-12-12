@@ -493,7 +493,130 @@ release is not published without user authorization.
    project-owned prefix strategy before broad compatibility claims.
 10. Profile, package and run the release checklist on supported environments.
 
-## 8. Progress accounting
+## 8. Detailed Execution Plan — Audio, Icons, Real Wine Parity & Theme Architecture
+
+This section documents the detailed implementation roadmap for the active
+workstreams: transparent Linux Start-menu icon, complete Reborn XP sound & music
+integration, comprehensive icon accuracy (including dynamic Recycle Bin),
+bidirectional Wine & Control Panel parity, real Wine CMD execution, and the
+modular Theme Engine foundation (XP visual styles now, extensible to Windows 7
+Aero and Windows 11 Mica/Fluent in the long-term roadmap).
+
+### 8.1 Linux Start Menu / Desktop Icon Transparency
+- **Problem:** `assets/winxp-icon.png` and `assets/winxp-icons/{16,32,48,64,128,256,512}x*.png`
+  have an opaque white `(255, 255, 255, 255)` background matte around the rounded square
+  and XP flag emblem, making the icon appear with a white box in Linux desktop menus,
+  panels, and docks.
+- **Implementation:**
+  1. Flood-fill from the four image corners across contiguous white/near-white background
+     pixels with smooth antialiased alpha edge feathering, preserving all interior white
+     highlights and glare inside the icon.
+  2. Regenerate `assets/winxp-icon.png` and all 7 hicolor sizes in `assets/winxp-icons/`
+     with verified RGBA corner transparency `(0, 0, 0, 0)`.
+  3. Update any installed local icon caches (`~/.local/share/icons/hicolor`, `pixmaps`)
+     and add a unit test verifying that all embedded launcher icons have transparent corners.
+
+### 8.2 Complete Reborn XP Sounds & Music Integration
+- **System Sound Scheme (`https://xp.quenq.com/res/audio/soundschemes/xp/`):**
+  - Ensure all 21 authentic XP system event WAVs are present in `assets/sounds/` and
+    `scripts/fetch-sounds.sh`:
+    - `startup.wav`, `shutdown.wav`, `logon.wav`, `logoff.wav`, `tada.wav`, `ding.wav`,
+      `error.wav`, `exclamation.wav`, `balloon.wav`, `recycle.wav`, `chimes.wav`, `start.wav`
+    - Plus the remaining Reborn XP events: `critical_stop.wav`, `default_beep.wav`,
+      `device_connect.wav`, `device_disconnect.wav`, `device_fail.wav`, ` low_battery.wav`,
+      `critical_battery.wav`, `notify.wav`, `print_complete.wav`, `program_error.wav`,
+      `question.wav`, `system_notification.wav`, `windows_POPUP_BLOCKED.wav`, `menu_command.wav`.
+- **Music & Long-Form Audio (`https://xp.quenq.com/res/audio/` & `res/media/`):**
+  - OOBE welcome music: `title.mp3` (`assets/sounds/title.mp3`), played during the OOBE
+    wizard and controllable via `src/sound.rs` music channel.
+  - Sample Music tracks (`Becky.mp3`, `DavidByrne.mp3`, `NewStories.mp3`, ` Beethoven.mp3`)
+    and Windows MIDI tracks (`onestop.mid`, `flourish.mid`, `town.mid`) plus Pinball
+    sound/music support.
+  - Provision Sample Music into the user's `My Music / Sample Music` folder in the VFS
+    and wire `Winamp` and `Sounds and Audio Devices` to play real audio tracks via a
+    controllable background music player process (`mpv`, `ffplay`, `paplay`, `pw-play`,
+    with clean stop/pause/switch track lifecycle management in `src/sound.rs`).
+
+### 8.3 Icon Audit & Dynamic Recycle Bin
+- **Dynamic Recycle Bin Icon:**
+  - Generate distinct, crisp `recyclebin-empty-32.png` / `recyclebin-full-32.png` (and 16x16
+    variants) in `assets/windowsIcons/`.
+  - Update Desktop (`src/app.rs` / `src/icons.rs`), Explorer (`src/apps/explorer.rs`), and
+    Start Menu (`src/startmenu.rs`) so the Recycle Bin icon dynamically reflects whether
+    `vfs.list_trash()` is empty or contains items.
+- **Reborn XP & Shell32 Icon Set Audit:**
+  - Download missing authentic Reborn XP icons from `https://xp.quenq.com/res/icons/`
+    (Control Panel applets, file types, apps, tray icons, hardware/drive icons).
+  - Fix duplicate/placeholder icons in `src/apps/controlpanel.rs` (where Wine Configuration
+    and Sounds shared `846`, Keyboard used a 16x16 icon scaled to 32x32, Fonts reused
+    My Documents `308`, etc.).
+  - Expand `icon_for()` in `src/apps/explorer.rs` to distinguish folders, executables
+    (`.exe`, `.com`, `.msi`), scripts/batch (`.bat`, `.cmd`, `.reg`), images (`.png`,
+    `.jpg`, `.bmp`, `.gif`, `.ico`), audio/music (`.wav`, `.mp3`, `.mid`, `.ogg`),
+    video (`.avi`, `.mp4`, `.wmv`), rich text/docs (`.rtf`, `.doc`, `.pdf`), archives
+    (`.zip`, `.cab`, `.7z`), HTML/web (`.htm`, `.html`, `.url`), DLL/system files
+    (`.dll`, `.sys`, `.ini`, `.inf`), and text/logs (`.txt`, `.log`).
+  - Fix Task Manager window icon (`taskmgr` icon instead of generic `windows.png`),
+    RegEdit icon (`regedit` cube icon), Help icon, My Computer real Wine drive icons, etc.
+
+### 8.4 Real Wine CMD & Prefix Execution Parity
+- **Real Wine Command Prompt (`src/apps/cmd.rs` & `src/wine.rs`):**
+  - Bridge `Cmd` directly with the real Wine environment (`WINEPREFIX`, `dosdevices` drives
+    `C:`, `Z:`, etc., and Wine registry environment variables from
+    `HKCU\Environment` and `HKLM\System\CurrentControlSet\Control\Session Manager\Environment`).
+  - Support switching across all Wine drives (`C:`, `D:`, `Z:`, etc.) in both `Vfs` and `Cmd`.
+  - Route external commands, `.bat`/`.cmd` scripts, `.exe` binaries, and Wine built-ins
+    (`reg`, `net`, `sc`, `tasklist`, `taskkill`, `ipconfig`, `winecfg`, `control`,
+    `notepad`, `msiexec`, `winedbg`, `winepath`, `attrib`, `xcopy`, `findstr`, `where`)
+    through non-blocking/streamed or bounded `wine cmd.exe /c` execution with `WINEDEBUG=-all`
+    (stripping Wine fixme noise while preserving real command stdout/stderr and exit codes).
+  - Synchronize `set VAR=VAL` and `cd` changes with subsequent Wine process invocations.
+
+### 8.5 Bidirectional Wine & Control Panel / Desktop Parity
+- **Two-Way State Synchronization (`src/wine.rs` ↔ Wine Registry & Prefix ↔ WineXP UI):**
+  - **Display Properties ↔ Wine Desktop/Colors/Metrics:**
+    - Reading/writing `HKCU\Control Panel\Desktop` (`Wallpaper`, `TileWallpaper`,
+      `WallpaperStyle`, `ScreenSaveTimeOut`, `ScreenSaveActive`) and `HKCU\Control Panel\Colors`
+      so changes in WineXP Display Properties update the Wine registry (affecting Wine apps)
+      and changes made via Wine tools (`winecfg`, `regedit`, `control`) are reflected in WineXP.
+  - **Wine Configuration (`src/apps/winecfg.rs`):**
+    - Add full `winecfg` tabs: **Applications** (with per-app Windows Version override),
+      **Libraries** (DLL overrides in `HKCU\Software\Wine\DllOverrides`), **Graphics**
+      (screen DPI `LogPixels`, window manager decoration/virtual desktop settings in
+      `HKCU\Software\Wine\X11 Driver`), **Drives** (add/remove/inspect `dosdevices` symlinks),
+      **Audio** (sound driver info & test), and **Desktop Integration** (shell folder links).
+  - **Control Panel Parity (`src/apps/controlpanel.rs`):**
+    - Every Control Panel applet is launchable (Mouse, Keyboard, Fonts, Network Connections,
+      Printers and Faxes, Regional and Language Options, Power Options, Administrative Tools,
+      Taskbar and Start Menu, plus existing applets) and syncs with real Wine settings/registry
+      or launches the corresponding Wine `.cpl` applet when requested.
+  - **My Computer & Explorer Drive Parity:**
+    - `My Computer` dynamically enumerates all real Wine drives from `wine::drives()` (`C:`,
+      `Z:`, etc.) alongside real user folders, and double-clicking any drive opens `Explorer`
+      at that drive root.
+
+### 8.6 Modular Theme Engine Architecture (XP Themes Now + Long-Term Win7/Win11 Foundation)
+- **Theme Engine (`src/theme.rs` & `src/settings.rs`):**
+  - Introduce a structured `DesktopTheme` / `VisualStyle` model persisted in `Settings` and
+    mirrored to `HKCU\Software\Microsoft\Windows\CurrentVersion\ThemeManager`:
+    - **Luna Blue** (Default)
+    - **Luna Olive Green** (Authentic Homestead olive titlebar, taskbar, Start button/panel)
+    - **Luna Silver** (Authentic Metallic silver titlebar, taskbar, Start panel)
+    - **Royale** (Media Center Energy Blue glossy gradients)
+    - **Zune** (Dark charcoal/black titlebar & taskbar with Zune orange accents)
+    - **Watercolor** (Whistler crisp blue/white flat frame style)
+    - **Windows Classic** (Beveled Win9x/2000 3D grey chrome & classic navy gradient titlebar)
+  - Wire `Display Properties` (Themes, Desktop, Appearance tabs) so selecting a Theme,
+    Visual Style, Color Scheme, Wallpaper, Position (Center/Tile/Stretch), or Background Color
+    and clicking **Apply** / **OK** immediately updates the live WineXP desktop, taskbar,
+    window chrome, Start menu, and Wine registry `HKCU\Control Panel\Colors`.
+  - **Long-Term Multi-OS Shell Abstraction:**
+    - Design the theme/shell metric descriptors (`TitlebarStyle`, `TaskbarStyle`,
+      `StartMenuStyle`, `WindowCornerRadius`, `GlassOpacity`) so future Windows 7 (Aero Glass)
+      and Windows 11 (Centered Taskbar, Mica/Fluent rounded corners) personalities plug into
+      the same shell renderer without rewriting apps or Wine integration.
+
+## 9. Progress accounting
 
 The live task list tracks the current slice; this roadmap is intentionally much
 larger than a single implementation batch. Mark a phase complete only when its
